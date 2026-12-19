@@ -1,0 +1,203 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"p2p-transfer/internal/bootstrap"
+)
+
+func main() {
+	root, err := managerRoot()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "p2p-transfer:", err)
+		os.Exit(1)
+	}
+	if err := run(root, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "p2p-transfer:", err)
+		os.Exit(1)
+	}
+}
+
+func managerRoot() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("cannot determine executable path: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return filepath.Dir(exe), nil
+}
+
+func run(root string, args []string) error {
+	if len(args) == 0 {
+		if fileExists(filepath.Join(root, bootstrap.ClientConfigName)) {
+			return runClient(root)
+		}
+		usage()
+		return nil
+	}
+	switch args[0] {
+	case "set-root":
+		return commandSetRoot(root, args[1:])
+	case "init":
+		return commandInit(root, args[1:])
+	case "server":
+		if len(args) > 1 {
+			return errors.New("server takes no arguments")
+		}
+		return runServer(root)
+	case "client":
+		if len(args) > 1 {
+			return errors.New("client takes no arguments")
+		}
+		return runClient(root)
+	case "help", "-h", "--help":
+		usage()
+		return nil
+	default:
+		return fmt.Errorf("unknown command %q", args[0])
+	}
+}
+
+func commandSetRoot(root string, args []string) error {
+	fs := flag.NewFlagSet("set-root", flag.ContinueOnError)
+	domain := fs.String("domain", "", "public DNS name or IP covered by the server certificate")
+	port := fs.Int("port", 0, "TCP/TLS port (default 8443; 0 keeps an existing value)")
+	udpPort := fs.Int("udp-port", 0, "UDP hole-punch port (default 3478; 0 keeps an existing value)")
+	certSource := fs.String("cert-source", "", "Baota certificate directory (default: auto-detect /www/server/panel/vhost/cert/<host>)")
+	certSync := fs.Int("cert-sync-seconds", 0, "certificate sync interval in seconds (default 60)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	project, err := bootstrap.SetRoot(root, bootstrap.SetRootOptions{
+		Domain:          *domain,
+		Port:            *port,
+		UDPPort:         *udpPort,
+		CertSource:      *certSource,
+		CertSyncSeconds: *certSync,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println("项目根目录:", project.Root)
+	if project.PublicHost == "" {
+		fmt.Println("公网主机: 未推导出来；可在 init 时从证书 SAN 推导，或重新运行 set-root -domain <域名>")
+	} else {
+		fmt.Println("公网主机:", project.PublicHost)
+	}
+	fmt.Println("TCP/TLS 监听:", project.Listen)
+	fmt.Println("UDP 监听:", project.UDPListen)
+	if project.CertSourceDir != "" {
+		fmt.Println("证书源目录:", project.CertSourceDir)
+	} else {
+		fmt.Println("证书源目录: 未自动发现，init 将使用项目 certs/ 中的手工证书")
+	}
+	fmt.Println("证书同步间隔:", project.CertSyncSeconds, "秒")
+	fmt.Println("已写入:", filepath.Join(root, filepath.FromSlash(bootstrap.ProjectConfigPath)))
+	if project.CertSourceDir != "" {
+		fmt.Println("下一步：确认宝塔证书目录可用，再运行 ./p2p-transfer init（init 会自动同步证书）")
+	} else {
+		fmt.Println("下一步：把证书放入 certs/，再运行 ./p2p-transfer init")
+	}
+	return nil
+}
+
+func commandInit(root string, args []string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	force := fs.Bool("force", false, "replace existing server config/client packages and rotate role passwords")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	res, err := bootstrap.Init(root, *force)
+	if err != nil {
+		return err
+	}
+	fmt.Println("证书校验通过，公网主机:", res.PublicHost)
+	fmt.Println("服务端配置:", res.ServerConfig)
+	fmt.Println("Windows 客户端包:", res.WindowsPackage)
+	fmt.Println("Ubuntu 客户端包:", res.UbuntuPackage)
+	fmt.Println("客户端服务地址:", res.ServerURL)
+	if res.CertSource != "" {
+		fmt.Println("证书源目录:", res.CertSource)
+	} else {
+		fmt.Println("证书源目录: 使用项目 certs/ 手工证书")
+	}
+	if res.LogFile != "" {
+		fmt.Println("服务端日志文件:", res.LogFile)
+	}
+	if res.Rotated {
+		fmt.Println("已轮换角色密码；旧客户端配置需要重新分发。")
+	}
+	if res.CAIncluded {
+		fmt.Println("客户端包已附带 CA 证书。")
+	}
+	fmt.Println("密码只写入配置文件，未输出到终端。")
+	fmt.Println("分发时分别下载 clients/windows/p2p-transfer 和 clients/ubuntu/p2p-transfer，不要公开服务器根目录。")
+	return nil
+}
+
+func runServer(root string) error {
+	if runtime.GOOS == "windows" {
+		return errors.New("the server role is Linux-only; run this command on the Linux server")
+	}
+	cfg := filepath.Join(root, filepath.FromSlash(bootstrap.ServerConfigPath))
+	if !fileExists(cfg) {
+		return errors.New("configs/server.json not found; run `./p2p-transfer init` first")
+	}
+	return execRole(root, bootstrap.ServerBinaryPath, []string{"-config", bootstrap.ServerConfigPath})
+}
+
+func runClient(root string) error {
+	if runtime.GOOS == "windows" {
+		return errors.New("on Windows run p2p-transfer.exe client instead")
+	}
+	cfg := filepath.Join(root, bootstrap.ClientConfigName)
+	if !fileExists(cfg) {
+		return errors.New("client.json not found; run this command inside a client package generated by the server")
+	}
+	return execRole(root, bootstrap.UbuntuClientPath, []string{"-config", bootstrap.ClientConfigName})
+}
+
+func execRole(root, binary string, args []string) error {
+	return runRole(root, binary, args)
+}
+
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `用法:
+  p2p-transfer set-root [-domain HOST] [-port 8443] [-udp-port 3478]
+                       [-cert-source DIR] [-cert-sync-seconds 60]
+      把项目绝对位置写入 configs/project.json；默认从父目录名推导域名，
+      并尝试发现宝塔证书目录 /www/server/panel/vhost/cert/<host>。
+
+  p2p-transfer init [-force]
+      校验证书，在服务端生成两个角色密码、configs/server.json
+      和 clients/windows、clients/ubuntu 两个客户端包。
+      -force 会轮换密码，旧客户端需要重新下载。
+
+  p2p-transfer server
+      使用 configs/server.json 启动公网服务器（仅 Linux）。
+
+  p2p-transfer client
+      在客户端包内使用 client.json 启动 Ubuntu 客户端。
+      Windows 客户端包使用 p2p-transfer.exe client。
+
+在客户端包内且存在 client.json 时，不带参数运行等价于 client。`)
+}

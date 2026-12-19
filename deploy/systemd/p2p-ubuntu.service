@@ -1,0 +1,23 @@
+[Unit]
+Description=P2P Transfer Ubuntu client
+Documentation=file:/opt/p2p-transfer/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Replace this with the account that owns the generated client package and
+# the files/directories to be shared. PACKAGE_ROOT is where the Ubuntu client
+# package was extracted.
+User=p2pclient
+Group=p2pclient
+WorkingDirectory=/opt/p2p-transfer
+ExecStart=/opt/p2p-transfer/p2p-transfer client
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

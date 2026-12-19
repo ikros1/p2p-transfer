@@ -1,0 +1,12 @@
+[p2p-server]
+enabled = true
+filter = p2p-server
+backend = systemd
+# Reference values; tune to your threat model.
+maxretry = 5
+findtime = 10m
+bantime = 1h
+# Direct exposure of the server TLS port. If you change the listen port,
+# adjust this value. Do not use this jail unchanged behind a reverse proxy.
+banaction = iptables-multiport
+port = 8443
