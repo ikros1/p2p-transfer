@@ -200,7 +200,7 @@ sudo systemctl enable --now p2p-server
 sudo journalctl -u p2p-server -f
 ```
 
-systemd 示例使用 `User=p2p`。请让运行服务端的用户能读取 `configs/server.json`、宝塔证书目录和 `certs/privkey.pem`，并能写入 `certs/` 和 `logs/`；最简单的是用同一个用户执行 `set-root` / `init`，或者初始化后把相应所有权/权限交给该服务用户。真实路径或运行用户不同时，请对应修改 unit 文件。
+systemd 示例使用 `User=p2p`。请让运行服务端的用户能读取 `configs/server.json`、宝塔证书目录和 `certs/privkey.pem`，并能写入 `certs/` 和 `logs/`；最简单的是用同一个用户执行 `set-root` / `init`，或者初始化后把相应所有权/权限交给该服务用户。真实路径或运行用户不同时，请对应修改 unit 文件。后续替换新版本二进制和 unit 的完整流程见下方“升级到新版本（重新部署）”。
 
 看到 `client connected`（带 `event=LOGIN_OK`）表示客户端已通过认证接入。服务端事件日志写入 `logs/server.log`，同时镜像到 stderr/systemd journal；认证失败行仍包含 `AUTH_FAILURE` 与 `ip=` 字段，供 fail2ban 匹配。正常文件传输不写服务端日志；具体事件见下文的“服务端日志”。
 
@@ -234,6 +234,44 @@ chmod +x p2p-transfer bin/p2p-ubuntu
 
 两个客户端包都使用同一条 `client` 命令。配置里的接收目录和状态目录是包内相对路径：`received/` 和 `state/`，整个客户端目录需要运行用户可写。需要共享的 Ubuntu 目录由运行该客户端的用户权限决定。
 
+### Ubuntu 开机自启（systemd）
+
+Ubuntu 客户端可以用 systemd 注册为服务，系统启动后自动运行，无需手动执行 `./p2p-transfer client`。在 Ubuntu 上执行：
+
+```bash
+cd /www/wwwroot/p2p.ikaros.love/ubuntu/p2p-transfer
+chmod +x p2p-transfer bin/p2p-ubuntu
+
+sudo tee /etc/systemd/system/p2p-ubuntu.service >/dev/null <<'EOF'
+[Unit]
+Description=P2P Transfer Ubuntu client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/www/wwwroot/p2p.ikaros.love/ubuntu/p2p-transfer
+ExecStart=/www/wwwroot/p2p.ikaros.love/ubuntu/p2p-transfer/p2p-transfer client
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now p2p-ubuntu
+sudo systemctl status p2p-ubuntu --no-pager
+sudo journalctl -u p2p-ubuntu -n 30 --no-pager
+```
+
+服务名为 `p2p-ubuntu`。`enable --now` 会立即启动并设置为开机自启；之后可用 `sudo systemctl restart p2p-ubuntu` 重启，用 `journalctl -u p2p-ubuntu -f` 持续查看日志。如果服务器上 Ubuntu 客户端包的路径不是 `/www/wwwroot/p2p.ikaros.love/ubuntu/p2p-transfer`，需要同时修改 `WorkingDirectory` 和 `ExecStart`。升级现有服务时保留该 unit 的路径和用户，并按下方“升级到新版本（重新部署）”替换二进制。
+
 ### 6. Nginx 只保留证书续签
 
 项目放在 `/www/wwwroot/p2p.ikaros.love/p2p-transfer`，里面的 `configs/`、`certs/`、`clients/`、`logs/` 含服务器配置、TLS 私钥、角色密码和日志。不要让宝塔站点把它们作为静态文件暴露。
@@ -244,6 +282,193 @@ chmod +x p2p-transfer bin/p2p-ubuntu
 - 现有 `deploy/nginx/p2p-transfer-deny.conf` 仍可作为额外的 `/p2p-transfer/` 禁止访问规则。
 
 Nginx 的 80/443 只用于证书续签，P2P 服务仍直接监听 8443/TCP 和 3478/UDP。客户端包请从宝塔文件管理器或 SCP 下载。
+
+## 升级到新版本（重新部署）
+
+先确认新版本已通过测试并完成构建：
+
+```bash
+go test ./...
+bash scripts/build.sh
+# Windows PowerShell:
+# powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+```
+
+构建产物在 `dist/p2p-transfer/`。把新产物上传并解压到服务器的临时目录（本文使用 `/tmp/p2p-transfer-new`），后续只从该目录复制需要更新的可执行文件和 unit。不要直接解压覆盖整个项目目录，也不要删除已有配置、证书、客户端包或客户端状态。
+
+### 1. 升级前：停止任务、备份、准备文件
+
+先关闭 Windows 客户端，停止 Ubuntu 客户端服务和服务端，避免替换正在运行的二进制文件，并让活动传输在可控时间中断：
+
+```bash
+# 在 Ubuntu 客户端主机执行，先停客户端：
+sudo systemctl stop p2p-ubuntu
+
+# 在服务端主机执行：
+sudo systemctl stop p2p-server
+```
+
+备份服务端配置和密钥。归档包含角色密码和 TLS 私钥，权限应限制为 root 可读：
+
+```bash
+cd /www/wwwroot/p2p.ikaros.love/p2p-transfer
+backup=/root/p2p-server-config-$(date +%F-%H%M%S).tar.gz
+sudo tar -czf "$backup" configs certs clients
+sudo chmod 600 "$backup"
+```
+
+Ubuntu 客户端至少备份 `client.json` 和 `state/`：
+
+```bash
+cd /www/wwwroot/p2p.ikaros.love/ubuntu/p2p-transfer
+backup=/root/p2p-ubuntu-client-$(date +%F-%H%M%S).tar.gz
+sudo tar -czf "$backup" client.json state
+sudo chmod 600 "$backup"
+```
+
+`received/` 是已接收文件，按需要另外备份；升级过程本身不会删除它。
+
+升级原则：
+
+- 常规升级不要运行 `./p2p-transfer init`，更不要运行 `init -force`；后者会轮换角色密码并让现有 Windows/Ubuntu 客户端配置失效。
+- 只有路径、监听端口、证书配置确实变化时才运行 `set-root` 并重新初始化。
+- 保留 `configs/`、`certs/`、`clients/`、客户端 `client.json`、`state/`、`received/` 和 `state/prefs.json`。
+
+### 2. 升级服务端（p2p-server.service）
+
+服务端有管理器和实际服务端两个可执行文件。unit 的 `ExecStart` 是 `.../p2p-transfer server`，管理器会再启动 `bin/p2p-server`，所以两个都要替换：
+
+```bash
+cd /www/wwwroot/p2p.ikaros.love/p2p-transfer
+sudo cp p2p-transfer p2p-transfer.previous
+sudo cp bin/p2p-server bin/p2p-server.previous
+sudo install -m 755 /tmp/p2p-transfer-new/p2p-transfer ./p2p-transfer
+sudo install -m 755 /tmp/p2p-transfer-new/bin/p2p-server ./bin/p2p-server
+```
+
+检查现有 unit 是否有本地修改，不要直接用模板覆盖自定义路径或用户：
+
+```bash
+systemctl cat p2p-server
+diff -u /etc/systemd/system/p2p-server.service deploy/systemd/p2p-server.service || true
+```
+
+只有确认部署包中的 unit 有更新（或路径、用户发生变化）时，才把修改合并后安装并重新加载 systemd：
+
+```bash
+sudo install -m 644 deploy/systemd/p2p-server.service /etc/systemd/system/p2p-server.service
+sudo systemctl daemon-reload
+```
+
+确认真实运行用户、工作目录和入口：
+
+```bash
+systemctl show p2p-server -p User -p Group -p WorkingDirectory -p ExecStart
+```
+
+示例 unit 使用 `User=p2p`，并限制只有 `certs/` 和 `logs/` 可写。确认该用户能读取 `configs/server.json`、`certs/` 和宝塔证书源，能写入 `certs/`、`logs/`；如果新版本需要新的可写目录，必须同步更新 unit 的 `ReadOnlyPaths`/`ReadWritePaths`，再执行 `daemon-reload`。
+
+启动并检查：
+
+```bash
+sudo systemctl start p2p-server
+sudo systemctl status p2p-server --no-pager
+sudo journalctl -u p2p-server -n 80 --no-pager
+```
+
+已启用的服务升级时使用 `start`/`restart`，不需要重复执行 `enable --now`。
+
+### 3. 升级 Ubuntu 客户端（p2p-ubuntu.service）
+
+先确认真实路径和运行用户：
+
+```bash
+systemctl cat p2p-ubuntu
+systemctl show p2p-ubuntu -p User -p Group -p WorkingDirectory -p ExecStart
+```
+
+README 前面的开机自启示例使用 `/www/wwwroot/p2p.ikaros.love/ubuntu/p2p-transfer` 和 `User=root`；`deploy/systemd/p2p-ubuntu.service` 是 `/opt/p2p-transfer`、`User=p2pclient` 的模板。不要盲目用模板覆盖已有的 unit。下面命令按 README 的 `/www/wwwroot/p2p.ikaros.love/ubuntu/p2p-transfer` 路径编写；如果你的 unit 使用 `/opt/p2p-transfer` 或其他目录，把 `cd` 和文件路径改成实际目录。
+
+停止服务并替换管理器和 Ubuntu 客户端二进制。unit 运行的是管理器 `p2p-transfer client`，管理器再启动 `bin/p2p-ubuntu`：
+
+```bash
+sudo systemctl stop p2p-ubuntu
+cd /www/wwwroot/p2p.ikaros.love/ubuntu/p2p-transfer
+sudo cp p2p-transfer p2p-transfer.previous
+sudo cp bin/p2p-ubuntu bin/p2p-ubuntu.previous
+sudo install -m 755 /tmp/p2p-transfer-new/p2p-transfer ./p2p-transfer
+sudo install -m 755 /tmp/p2p-transfer-new/bin/p2p-ubuntu ./bin/p2p-ubuntu
+```
+
+保留 `client.json`、`state/`、`received/` 和 `state/prefs.json`。如果 unit 的路径、用户和内容没有变化，不需要重新安装 unit；如果修改了 unit，则执行：
+
+```bash
+sudo systemctl daemon-reload
+```
+
+启动并检查：
+
+```bash
+sudo systemctl start p2p-ubuntu
+sudo systemctl status p2p-ubuntu --no-pager
+sudo journalctl -u p2p-ubuntu -n 80 --no-pager
+```
+
+旧 `client.json` 缺少新版本字段时会使用客户端默认值；只有服务端角色密码被轮换时，才需要更换 `client.json` 并重新分发客户端包。
+
+### 4. 升级 Windows 客户端
+
+关闭正在传输的 Windows 客户端，备份 `p2p-transfer.exe`、`client.json` 和 `state/`，用新的 `dist/p2p-transfer/p2p-transfer.exe` 替换同目录的可执行文件，保留 `client.json`、`state/`、`received/` 后重新启动。Windows 客户端不使用 systemd。
+
+如果通过服务端生成的 `clients/` 目录分发客户端包，只替换包内二进制并保留包内 `client.json`：
+
+- `clients/windows/p2p-transfer/p2p-transfer.exe`
+- `clients/ubuntu/p2p-transfer/p2p-transfer`
+- `clients/ubuntu/p2p-transfer/bin/p2p-ubuntu`
+
+不要为了更新二进制而运行 `init -force`，它会轮换角色密码并要求重新分发所有客户端配置。
+
+### 5. 升级顺序、验证与回滚
+
+建议顺序：停止两个客户端 → 停止服务端 → 备份 → 升级服务端 → 升级 Ubuntu 客户端 → 升级 Windows 客户端 → 启动并验证。服务端和两端客户端应升级到同一新版本，不要长期混用旧客户端，以完整支持新增的配置和协议字段。
+
+验证服务端：
+
+```bash
+systemctl is-active p2p-server
+sudo journalctl -u p2p-server -n 80 --no-pager
+```
+
+验证 Ubuntu 客户端（在客户端主机执行）：
+
+```bash
+systemctl is-active p2p-ubuntu
+sudo journalctl -u p2p-ubuntu -n 80 --no-pager
+```
+
+然后确认 Windows 界面显示“服务器：已连接”“Ubuntu：在线”，并完成一次小文件传输。升级重启会中断活动传输，断点仍保留，但进程重启本身不会恢复进行中的任务操作；升级后需要重新选择同一文件发起续传。
+
+回滚时先停止服务，恢复旧二进制和旧 unit，重新加载 systemd 后启动：
+
+```bash
+sudo systemctl stop p2p-server
+cd /www/wwwroot/p2p.ikaros.love/p2p-transfer
+sudo cp p2p-transfer.previous p2p-transfer
+sudo cp bin/p2p-server.previous bin/p2p-server
+sudo systemctl daemon-reload
+sudo systemctl start p2p-server
+sudo systemctl status p2p-server --no-pager
+```
+
+Ubuntu 客户端同理恢复 `p2p-transfer.previous`、`bin/p2p-ubuntu.previous` 后重启。升级前更新过 unit 的，还要恢复旧 unit 再 `daemon-reload`。配置、证书和角色密码没有变化时，回滚不需要重新初始化或重新分发 `client.json`。
+
+### 6. systemd 注意事项
+
+- 只有修改了 `/etc/systemd/system/*.service`（路径、用户、`ExecStart`、`ReadWritePaths` 等）才需要 `sudo systemctl daemon-reload`；只替换二进制后执行 `start`/`restart`。
+- 替换可执行文件前先 `stop` 服务，避免运行中的程序占用文件导致覆盖失败或被 systemd 重启；`enable --now` 只用于首次安装和启用。
+- 服务名和实际路径用 `systemctl cat`、`systemctl show` 确认；不同部署可能是 `/www/wwwroot/p2p.ikaros.love/...` 或 `/opt/p2p-transfer`。
+- 修改 unit 后可用 `sudo systemd-analyze verify p2p-server.service` 或 `p2p-ubuntu.service` 检查语法。
+- 服务端证书续期由宝塔同步并热加载，不需要因为证书续期重启服务或重新部署；只有二进制或 unit 变化才按本节升级。
 
 ## 证书续期、热加载与推送
 
@@ -287,12 +512,14 @@ Nginx 的 80/443 只用于证书续签，P2P 服务仍直接监听 8443/TCP 和 
 ### 打洞与中继
 
 1. 两端启动后各自绑定一个 UDP 套接字，用认证成功后下发的会话 cookie 向服务器 UDP 端口注册，周期性续期。
-2. 任务建立后，两端经控制通道交换临时 X25519 公钥，并各自上报本地候选地址；服务器在对端都准备好后下发 `p2p_info`（会话 ID 与对端候选）。
+2. 任务建立后，两端经控制通道交换临时 X25519 公钥，并各自上报本地候选地址；服务器在对端都准备好后下发 `p2p_info`（会话 ID 与对端候选）。Windows 在每次 P2P 准备前会刷新 UDP 注册并等待带匹配 token 的应答，使重试拿到端口变化后的最新公网映射。
 3. 两端用共享密钥派生的 HMAC 密钥认证打洞探测包，向每个候选探测；收到自己随机数的有效响应后确认路径。确认后在同一 UDP 套接字上启动 KCP 可靠流。
-4. Windows 侧为每次任务设定总超时（`p2p_timeout_seconds`，默认 12 秒）。超时、UDP 不可用、没有候选或探测失败时，发送 `relay_switch`，两端连接 `/relay/ws` 走公网中继。
-5. 打洞成功时界面显示“P2P 直连”；回退时界面显示“打洞失败，已切换到公网中继”，并弹出一次提醒。
+4. P2P 确认后仍按 `p2p_keepalive_seconds`（默认 5 秒）发送认证保活，并接受来自新公网端口的合法保活包，自动更新对端地址。NAT 外部端口变化时可以继续沿用 KCP 流；超过 `p2p_idle_timeout_seconds`（默认 20 秒）收不到任何合法入站包则判定链路失效并结束本次尝试。
+5. Windows 侧每次 P2P 尝试有 `p2p_timeout_seconds`（默认 12 秒）的建立超时。打洞失败、UDP 不可用或 P2P 链路中断只结束当前尝试，由任务操作层自动重试；不会在一次失败后直接切中继。
+6. 界面提供“公网流量转发”复选框，默认不勾选。未勾选时任何情况下都只重试 P2P，不连接 `/relay/ws`；勾选后，同一任务累计两次 P2P 尝试失败（建立失败或传输中断），后续尝试改用公网中继。中继失败也继续自动重试中继。
+7. 打洞成功时界面显示“P2P 直连”；使用中继时显示“公网流量转发”，并在每次任务操作首次进入中继时提醒一次。
 
-打洞使用自建 UDP 协议和 KCP（ARQ、流模式、重传），没有 WebRTC。UDP 被阻断、对称 NAT 或端口受限 NAT 时走中继。打洞只覆盖 IPv4；中继依赖 TCP/WSS。
+打洞使用自建 UDP 协议和 KCP（ARQ、流模式、重传），没有 WebRTC。UDP 被阻断、对称 NAT 或端口受限 NAT 时，只有用户勾选“公网流量转发”才会使用中继。打洞只覆盖 IPv4；中继依赖 TCP/WSS。
 
 ### 加密
 
@@ -310,7 +537,7 @@ Nginx 的 80/443 只用于证书续签，P2P 服务仍直接监听 8443/TCP 和 
 - 接收端在 `receive_dir/.p2p-tmp/` 保存临时文件，在 `state_dir` 保存 JSON 状态；状态只在数据落盘后推进。续传时把临时文件截断到已确认偏移，不信任未确认字节。
 - 取消、对端离线、传输中断都不删除临时文件和状态。再次发起包含相同 `fileId` 的任务即可续传；源文件被修改后则会重新传输。
 - 接收端只写入自己的 `receive_dir`，自动清洗文件名（包括 Windows 非法字符、保留名、尾随点空格），重名生成 `name (1).ext`，不覆盖已有文件。
-- 传输中途链路断开不会热切换中继：任务失败并保留断点，重试时重新尝试打洞，再失败则自动中继。
+- 传输中途链路断开（包括 NAT 端口重置）会保留断点并自动重试：每次尝试重新协商密钥/打洞，文件 `fileId` 不变，接收方从已确认分片续传。暂时性失败按 1、2、4、8、16、30 秒退避；等待服务器重连或 Ubuntu 上线不计入 P2P 失败次数。用户取消、认证失败、源文件变化和本地写盘/校验等永久错误不会自动重试。
 
 ## Windows 界面说明
 
@@ -318,9 +545,10 @@ Nginx 的 80/443 只用于证书续签，P2P 服务仍直接监听 8443/TCP 和 
 - 左侧“本机 · Windows”、右侧“远端 · Ubuntu”；路径栏可直接输入，点击“前往”；“主页/上级/刷新”用于导航；双击目录进入。
 - 文件行有复选框，勾选状态在切换目录后保留。只能勾选文件，目录只用于进入。
 - 左侧底部“传输到 Ubuntu →”把左侧已选文件发给 Ubuntu；右侧底部“← 传输到 Windows”把 Ubuntu 上已选文件拉回本机。
-- 下方任务区显示当前文件、总进度、速度、文件和字节数、P2P/中继模式。失败或取消时保留选择，可点击“重试上次”；成功后清除来源侧选择。
+- 下方任务区显示当前文件、总进度、速度、文件和字节数、P2P/中继模式，以及自动重试的尝试次数、等待原因和上次错误。取消会同时停止当前尝试和等待中的重试；等待退避时“重试上次”变为“立即重试”。成功后清除来源侧选择。
+- 任务区提供“公网流量转发”复选框：默认不勾选，只允许 P2P；勾选后才允许在 P2P 重试失败后使用公网中继。选择写入 `state/prefs.json`，下次启动沿用。传输中取消勾选会立即中止当前中继尝试并回到仅 P2P 重试。
 - 速度按本次任务实际新传输的字节计算（不把断点续传已有的部分算进去），显示任务平均速率：`约 X Mbps（Y MB/s）`。进度按 10 MiB 分块更新，因此界面不会用很短的瞬时窗口把分块突发误算成高速。
-- 打洞失败时弹出一次说明框，同时任务区常驻“打洞失败，已切换到公网中继”；之后继续通过中继完成传输。
+- 首次真正切换到公网流量转发时弹出一次说明框，并在任务区保留提示；同一任务操作的后续自动重试不会重复弹窗。
 
 ## fail2ban
 
@@ -397,10 +625,15 @@ sudo fail2ban-regex deploy/fail2ban/test-auth.log /etc/fail2ban/filter.d/p2p-ser
 | `ca_cert` | 自签名/私有 CA 时是包内 `certs/ca.pem`；宝塔公共 CA 时为空 |
 | `receive_dir` | 包内 `received/` |
 | `state_dir` | 包内 `state/` |
-| `p2p_timeout_seconds` | 默认 12 |
-| `force_relay` | 默认 `false`，仅诊断时设为 `true` |
+| `p2p_timeout_seconds` | 每次 P2P 尝试的建立超时，默认 12 |
+| `p2p_keepalive_seconds` | P2P 确认后的认证保活间隔，默认 5，范围 1–60 |
+| `p2p_idle_timeout_seconds` | 多久收不到合法入站包判定 P2P 失效，默认 20，至少为保活间隔的 3 倍，上限 600 |
+| `allow_relay` | 公网转发默认权限，默认 `false`；Windows 界面复选框会覆盖它并写入 `state/prefs.json` |
+| `force_relay` | 已废弃，仅为旧配置兼容：没有显式 `allow_relay` 且该值为 `true` 时视为允许公网转发，不再表示“强制只用中继” |
 
 相对路径按配置文件所在目录解析。
+
+> 策略升级：Windows 一次传输内累计两次 P2P 尝试失败（打洞失败或传输中断）后，下一次尝试才使用公网中继；前提是 `allow_relay` 为 `true` 或用户在界面勾选。未启用时客户端不会主动连接 `/relay/ws`，界面也会持续提示当前仅在使用 P2P 自动重试。
 
 ## 安全说明
 
@@ -433,7 +666,10 @@ sudo fail2ban-regex deploy/fail2ban/test-auth.log /etc/fail2ban/filter.d/p2p-ser
 | `服务器：连接中…` 一直不消失 | 检查 DNS、TLS 证书、服务器 8443/TCP 入站规则和系统时间。 |
 | Ubuntu 离线 | Ubuntu 客户端是否在运行、是否能访问服务器；查看其标准输出或服务日志。 |
 | Windows 仍显示“Ubuntu：在线”，但目录加载失败 | 对端可能刚掉线；刷新或稍等 `peer_status` 更新。 |
-| 始终使用公网中继 | UDP 3478 被防火墙/云安全组阻断、NAT 为对称/端口受限类型，或 `udp_public_host` 错误；可先用 `force_relay` 验证中继链路，再检查 UDP。 |
+| 勾选后仍长时间只显示 P2P 自动重试 | 连续两次 P2P 尝试失败后才会切换中继；若仍不切换，检查是否已真正勾选“公网流量转发”、`state/prefs.json` 是否可写，以及日志中的 P2P 错误分类。 |
+| 未勾选却出现公网中继 | 检查 Windows 客户端勾选状态和 `state/prefs.json`；旧配置中的 `force_relay=true` 且没有显式 `allow_relay` 也会被视为允许。把 `allow_relay` 设为 `false` 并在界面取消勾选。 |
+| 一直自动重试、始终不完成 | 未勾选时这是预期行为（只会 P2P）；查看“上次错误”和 Ubuntu 是否在线。勾选“公网流量转发”后，P2P 两次失败会切中继。永久错误（源文件变化、本地写盘失败等）不会自动重试。 |
+| 打洞失败但界面不再自动切中继 | 新版本默认禁止公网转发；需要勾选“公网流量转发”。同时检查服务端与两端客户端是否都已升级到支持新字段的版本。 |
 | 打断后没有续传 | 确保客户端包内 `state/` 未清空、临时文件所在磁盘未更换，且重新选择的是同一个未修改的文件。 |
 | 取消/失败后无法立刻重试 | 对端还在清理上一个任务时可能短暂拒绝；等界面显示失败/取消、对端在线后重试。 |
 | fail2ban 不生效 | 确认服务器由 systemd 的 `p2p-server.service` 启动、日志进入 journal、端口与 jail 的 `port` 一致；代理场景需在代理侧做封禁。 |
@@ -442,9 +678,9 @@ sudo fail2ban-regex deploy/fail2ban/test-auth.log /etc/fail2ban/filter.d/p2p-ser
 ## 已知限制
 
 - 仅支持文件，不支持目录递归传输；同一时刻一个任务。
-- 仅 IPv4 打洞；打洞失败自动中继。
+- 仅 IPv4 打洞。未勾选“公网流量转发”时，打洞失败或链路中断只会自动重试 P2P。
 - 单个 Windows 和一个 Ubuntu 身份；没有多用户/多租户。
-- 不自动恢复正在传输中的 P2P/中继断线，需要重试（但断点保留）。
+- 自动重试按任务操作进行，不跨应用重启恢复；断点文件保存在 `state/` 和 `.p2p-tmp/`，重启后需重新选择同一文件发起。两端同时更换 NAT 映射且旧地址全部失效时，需要等本次尝试判失效后重新打洞。
 - 不提供 Web/浏览器界面，不实现 STUN/ICE/TURN，不使用 WebRTC。
 - 中继服务器能看到控制面元数据；由于服务器协调密钥交换，不能防御被攻陷服务器的主动中间人。
 - 若客户端修改了源文件的元数据（大小/修改时间），会视为新文件，旧断点不会被复用。
@@ -469,6 +705,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 - `bin/p2p-server`、`bin/p2p-ubuntu`（linux/amd64）
 - `certs/README.md`、`configs/README.md`、`deploy/`、`README.md`
 
+`dist/` 是构建产物，已在 `.gitignore` 中忽略，不会被 git 跟踪；修改任何 Go 源码后必须重新运行上面的构建脚本，直接复制旧的 `dist/p2p-transfer/` 不会带上新代码。重新构建后请核对其中二进制的时间戳和哈希，再上传部署。
+
 Windows 资源清单 `cmd/windows-client/app.manifest` 已随项目提供，`cmd/windows-client/rsrc_windows_amd64.syso` 已生成；若缺失，构建脚本会用 `rsrc` 重新生成（需要网络下载构建工具）。
 
 测试覆盖：
@@ -478,6 +716,8 @@ Windows 资源清单 `cmd/windows-client/app.manifest` 已随项目提供，`cmd
 - 宝塔证书源同步、证书/私钥匹配校验、无效源保留旧证书、无重启热加载、可选 CA 同步；
 - 客户端证书更新通知的链校验、有效期匹配和不修改信任根；
 - 服务端登录/槽位日志、证书推送日志、传输成功不写日志而失败/取消写摘要日志；
-- 本机回环上的 P2P 双向传输（超过一个 10 MiB 分片）、中继回退、取消后续传、零字节文件、远端目录浏览；
+- 本机回环上的 P2P 双向传输（超过一个 10 MiB 分片）、取消后续传、零字节文件、远端目录浏览；
+- 自动重试与公网转发策略：无 UDP 时未勾选只重试 P2P、不产生中继配对，勾选后在两次 P2P 失败后中继完成，等待期间开启开关可立即继续；重试循环白盒测试覆盖退避、P2P 失败计数、源文件身份保持；
+- NAT 保活：新来源地址经 HMAC 认证后更新 P2P 路由，未认证来源被拒绝；空闲 watchdog 会使阻塞中的 KCP 流返回明确错误；
 - 续传偏移白盒测试：预置 10 MiB 已提交前缀后继续传输 21 MiB 源文件，验证前缀未被重发；
 - AEAD 记录层的往返、篡改和错误密钥检测；文件名清洗/重名、目录过滤、文件标识。

@@ -46,10 +46,31 @@ type Client struct {
 	ReceiveDir        string `json:"receive_dir"`
 	StateDir          string `json:"state_dir"`
 	P2PTimeoutSeconds int    `json:"p2p_timeout_seconds"`
-	ForceRelay        bool   `json:"force_relay"`
+	// AllowRelay is the deployment default for whether the Windows client may
+	// fall back to the public relay. The UI preference in state/prefs.json
+	// overrides it at runtime. A nil value keeps backward compatibility with
+	// the deprecated ForceRelay field and otherwise means false.
+	AllowRelay *bool `json:"allow_relay,omitempty"`
+	// ForceRelay is accepted only for older configs. It is no longer a
+	// "always relay" switch; see RelayAllowed.
+	ForceRelay            bool `json:"force_relay,omitempty"`
+	P2PKeepaliveSeconds   int  `json:"p2p_keepalive_seconds,omitempty"`
+	P2PIdleTimeoutSeconds int  `json:"p2p_idle_timeout_seconds,omitempty"`
 
 	configDir  string
 	configPath string
+}
+
+// RelayAllowed reports whether relay fallback is allowed by default. The
+// Windows UI persists an explicit choice separately.
+func (c *Client) RelayAllowed() bool {
+	if c == nil {
+		return false
+	}
+	if c.AllowRelay != nil {
+		return *c.AllowRelay
+	}
+	return c.ForceRelay
 }
 
 func (s *Server) ConfigDir() string { return s.configDir }
@@ -154,6 +175,21 @@ func LoadClient(path string) (*Client, error) {
 	}
 	if cfg.P2PTimeoutSeconds > 300 {
 		return nil, errors.New("p2p_timeout_seconds too large")
+	}
+	if cfg.P2PKeepaliveSeconds <= 0 {
+		cfg.P2PKeepaliveSeconds = 5
+	}
+	if cfg.P2PKeepaliveSeconds > 60 {
+		return nil, errors.New("p2p_keepalive_seconds too large")
+	}
+	if cfg.P2PIdleTimeoutSeconds <= 0 {
+		cfg.P2PIdleTimeoutSeconds = 20
+	}
+	if cfg.P2PIdleTimeoutSeconds > 600 {
+		return nil, errors.New("p2p_idle_timeout_seconds too large")
+	}
+	if cfg.P2PIdleTimeoutSeconds < 3*cfg.P2PKeepaliveSeconds {
+		return nil, errors.New("p2p_idle_timeout_seconds must be at least 3x p2p_keepalive_seconds")
 	}
 	return &cfg, nil
 }

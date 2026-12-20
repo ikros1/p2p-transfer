@@ -40,6 +40,15 @@ type testEnv struct {
 	winSrc  string
 	ubuSrc  string
 	root    string
+	srvLogs syncBuffer
+}
+
+type envOptions struct {
+	allowRelay  bool
+	disableUDP  bool
+	p2pTimeout  int
+	keepalive   int
+	idleTimeout int
 }
 
 func discardLogger() *slog.Logger {
@@ -78,7 +87,12 @@ func waitForLog(t *testing.T, buf *syncBuffer, substr string, timeout time.Durat
 	t.Fatalf("timed out waiting for log %q; got %q", substr, buf.String())
 }
 
-func newEnv(t *testing.T, forceRelay bool) *testEnv {
+func newEnv(t *testing.T, allowRelay bool) *testEnv {
+	t.Helper()
+	return newEnvOptions(t, envOptions{allowRelay: allowRelay})
+}
+
+func newEnvOptions(t *testing.T, opts envOptions) *testEnv {
 	t.Helper()
 	root := t.TempDir()
 	e := &testEnv{
@@ -94,32 +108,52 @@ func newEnv(t *testing.T, forceRelay bool) *testEnv {
 			t.Fatal(err)
 		}
 	}
+	p2pTimeout := opts.p2pTimeout
+	if p2pTimeout <= 0 {
+		p2pTimeout = 6
+	}
+	udpListen := "127.0.0.1:0"
+	if opts.disableUDP {
+		udpListen = "off"
+	}
 	srvCfg := &config.Server{
 		Listen:          "127.0.0.1:0",
 		WindowsPassword: "windows-password",
 		UbuntuPassword:  "ubuntu-password",
-		UDPListen:       "127.0.0.1:0",
+		UDPListen:       udpListen,
 		UDPPublicHost:   "127.0.0.1",
 		LogLevel:        "error",
 	}
-	e.srv = server.New(srvCfg, discardLogger())
+	srvOut := io.Writer(&e.srvLogs)
+	if os.Getenv("P2P_TEST_LOGS") != "" {
+		srvOut = io.MultiWriter(&e.srvLogs, os.Stderr)
+	}
+	srvLog := slog.New(slog.NewTextHandler(srvOut, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	e.srv = server.New(srvCfg, srvLog)
 	if err := e.srv.Start(); err != nil {
 		t.Fatal(err)
 	}
 	winCfg := &config.Client{
-		ServerURL:         "ws://" + e.srv.HTTPAddr(),
-		Password:          srvCfg.WindowsPassword,
-		ReceiveDir:        e.winRecv,
-		StateDir:          filepath.Join(root, "win-state"),
-		P2PTimeoutSeconds: 6,
-		ForceRelay:        forceRelay,
+		ServerURL:             "ws://" + e.srv.HTTPAddr(),
+		Password:              srvCfg.WindowsPassword,
+		ReceiveDir:            e.winRecv,
+		StateDir:              filepath.Join(root, "win-state"),
+		P2PTimeoutSeconds:     p2pTimeout,
+		P2PKeepaliveSeconds:   opts.keepalive,
+		P2PIdleTimeoutSeconds: opts.idleTimeout,
+	}
+	if opts.allowRelay {
+		v := true
+		winCfg.AllowRelay = &v
 	}
 	ubuCfg := &config.Client{
-		ServerURL:         "ws://" + e.srv.HTTPAddr(),
-		Password:          srvCfg.UbuntuPassword,
-		ReceiveDir:        e.ubuRecv,
-		StateDir:          filepath.Join(root, "ubu-state"),
-		P2PTimeoutSeconds: 6,
+		ServerURL:             "ws://" + e.srv.HTTPAddr(),
+		Password:              srvCfg.UbuntuPassword,
+		ReceiveDir:            e.ubuRecv,
+		StateDir:              filepath.Join(root, "ubu-state"),
+		P2PTimeoutSeconds:     p2pTimeout,
+		P2PKeepaliveSeconds:   opts.keepalive,
+		P2PIdleTimeoutSeconds: opts.idleTimeout,
 	}
 	var err error
 	e.win, err = agent.New(winCfg, protocol.RoleWindows, discardLogger())
@@ -520,6 +554,46 @@ func (e *testEnv) startWindowsToUbuntu(file string) *agent.JobSnapshot {
 	return e.waitJob(e.win, prev, 90*time.Second)
 }
 
+// waitTransferDone waits for the operation-level outcome. A failed attempt
+// with an active automatic retry is not terminal.
+func (e *testEnv) waitTransferDone(a *agent.Agent, prevID string, timeout time.Duration) *agent.JobSnapshot {
+	e.t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		st := a.Status()
+		if st.Job != nil && st.Job.ID != prevID {
+			switch st.Job.Status {
+			case "completed", "cancelled":
+				return st.Job
+			case "failed":
+				if st.Retry == nil {
+					return st.Job
+				}
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	st := a.Status()
+	if st.Job != nil {
+		e.t.Fatalf("transfer did not finish: %+v retry=%+v", *st.Job, st.Retry)
+	}
+	e.t.Fatalf("transfer did not start: retry=%+v", st.Retry)
+	return nil
+}
+
+func (e *testEnv) startWindowsToUbuntuAuto(file string) *agent.JobSnapshot {
+	e.t.Helper()
+	src := filepath.Join(e.winSrc, file)
+	prev := ""
+	if st := e.win.Status(); st.Job != nil {
+		prev = st.Job.ID
+	}
+	if err := e.win.StartTransfer(protocol.DirectionWinToUbuntu, []string{src}); err != nil {
+		e.t.Fatalf("StartTransfer: %v", err)
+	}
+	return e.waitTransferDone(e.win, prev, 90*time.Second)
+}
+
 func (e *testEnv) startUbuntuToWindows(file string) *agent.JobSnapshot {
 	e.t.Helper()
 	src := filepath.Join(e.ubuSrc, file)
@@ -600,12 +674,12 @@ func TestP2PBothDirectionsAndListing(t *testing.T) {
 	}
 }
 
-func TestRelayFallback(t *testing.T) {
-	e := newEnv(t, true)
+func TestRelayEscalatesAfterP2PFailuresWhenAllowed(t *testing.T) {
+	e := newEnvOptions(t, envOptions{allowRelay: true, disableUDP: true, p2pTimeout: 1})
 	name := "relay.bin"
 	src := filepath.Join(e.winSrc, name)
 	makeFile(t, src, 3<<20)
-	job := e.startWindowsToUbuntu(name)
+	job := e.startWindowsToUbuntuAuto(name)
 	if job.Status != "completed" {
 		t.Fatalf("relay job: %+v", *job)
 	}
@@ -614,6 +688,93 @@ func TestRelayFallback(t *testing.T) {
 	}
 	if got, want := fileSHA(t, filepath.Join(e.ubuRecv, name)), fileSHA(t, src); got != want {
 		t.Fatalf("relay hash mismatch")
+	}
+	if !strings.Contains(e.srvLogs.String(), "relay paired") {
+		t.Fatalf("server did not observe a relay pairing")
+	}
+}
+
+func TestNoRelayWhenUnchecked(t *testing.T) {
+	e := newEnvOptions(t, envOptions{allowRelay: false, disableUDP: true, p2pTimeout: 1})
+	name := "no-relay.bin"
+	src := filepath.Join(e.winSrc, name)
+	makeFile(t, src, 1<<20)
+	prev := ""
+	if st := e.win.Status(); st.Job != nil {
+		prev = st.Job.ID
+	}
+	if err := e.win.StartTransfer(protocol.DirectionWinToUbuntu, []string{src}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	var st agent.Status
+	for {
+		st = e.win.Status()
+		if st.Retry != nil && st.Retry.P2PFailures >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("P2P failures were not retried: retry=%+v job=%+v", st.Retry, st.Job)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if st.Job == nil || st.Job.ID == prev {
+		t.Fatalf("no job attempt observed: %+v", st.Job)
+	}
+	if st.Job.Status == "completed" || st.Job.Mode == "relay" {
+		t.Fatalf("unchecked relay unexpectedly completed/relayed: %+v", *st.Job)
+	}
+	if strings.Contains(e.srvLogs.String(), "relay paired") {
+		t.Fatalf("server paired a relay while allow_relay was false")
+	}
+	if err := e.win.CancelActiveTransfer(); err != nil {
+		t.Fatal(err)
+	}
+	cancelled := e.waitTransferDone(e.win, prev, 20*time.Second)
+	if cancelled.Status != "cancelled" {
+		t.Fatalf("expected cancelled, got %+v", *cancelled)
+	}
+}
+
+func TestEnableRelayWhileWaitingForRetry(t *testing.T) {
+	e := newEnvOptions(t, envOptions{allowRelay: false, disableUDP: true, p2pTimeout: 1})
+	name := "toggle-relay.bin"
+	src := filepath.Join(e.winSrc, name)
+	makeFile(t, src, 2<<20)
+	prev := ""
+	if st := e.win.Status(); st.Job != nil {
+		prev = st.Job.ID
+	}
+	if err := e.win.StartTransfer(protocol.DirectionWinToUbuntu, []string{src}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		st := e.win.Status()
+		if st.Retry != nil && st.Retry.P2PFailures >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("P2P failures were not retried: retry=%+v", st.Retry)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := e.win.SetAllowRelay(true); err != nil {
+		t.Fatal(err)
+	}
+	job := e.waitTransferDone(e.win, prev, 60*time.Second)
+	if job.Status != "completed" || job.Mode != "relay" {
+		t.Fatalf("expected relay completion after enabling, got %+v", *job)
+	}
+	if got, want := fileSHA(t, filepath.Join(e.ubuRecv, name)), fileSHA(t, src); got != want {
+		t.Fatalf("hash mismatch")
+	}
+	prefs, err := os.ReadFile(filepath.Join(e.root, "win-state", "prefs.json"))
+	if err != nil {
+		t.Fatalf("prefs not persisted: %v", err)
+	}
+	if !strings.Contains(string(prefs), `"allow_relay": true`) {
+		t.Fatalf("unexpected prefs: %s", prefs)
 	}
 }
 

@@ -41,12 +41,20 @@ func (s *Server) udpLoop() {
 		if as == nil {
 			continue
 		}
-		ack := make([]byte, udpHeaderSize)
+		// Echo the registration token. Clients use the matching ack to prove
+		// that the server observed their current UDP source address after a
+		// NAT port change; older clients send no payload and keep working.
+		echoLen := n - udpHeaderSize
+		if echoLen > 16 {
+			echoLen = 16
+		}
+		ack := make([]byte, udpHeaderSize+echoLen)
 		copy(ack[0:4], []byte(udpMagic))
 		ack[4] = udpVersion
 		ack[5] = udpTypeRegisterAck
 		binary.BigEndian.PutUint16(ack[6:8], 0)
 		copy(ack[8:24], cookie[:])
+		copy(ack[24:], buf[udpHeaderSize:udpHeaderSize+echoLen])
 		_, _ = s.udpConn.WriteToUDP(ack, from)
 	}
 }

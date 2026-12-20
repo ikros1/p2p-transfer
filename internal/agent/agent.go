@@ -58,6 +58,18 @@ type JobSnapshot struct {
 	UpdatedAt    time.Time
 }
 
+// RetryStatus describes the Windows operation-level automatic retry loop.
+type RetryStatus struct {
+	ID            string
+	Active        bool
+	Attempt       int
+	P2PFailures   int
+	UseRelay      bool
+	NextAttemptAt time.Time
+	Waiting       string
+	LastError     string
+}
+
 // Status is the full UI state.
 type Status struct {
 	Role        string
@@ -65,6 +77,8 @@ type Status struct {
 	ConnState   string
 	ConnMessage string
 	PeerOnline  bool
+	AllowRelay  bool
+	Retry       *RetryStatus
 	Job         *JobSnapshot
 }
 
@@ -86,12 +100,17 @@ type Agent struct {
 	connMessage string
 	peerOnline  bool
 	udpReady    bool
+	allowRelay  bool
 	active      *job
+	op          *transferOp
 	last        *JobSnapshot
 	listWaiters map[string]chan protocol.Envelope
 	closed      bool
 	done        chan struct{}
 	doneOnce    sync.Once
+	// testRunJob replaces the real network job in unit tests of the retry
+	// loop. It is nil in production.
+	testRunJob func(*job) jobResult
 }
 
 // New creates an agent. Call Start to begin connecting.
@@ -113,6 +132,7 @@ func New(cfg *config.Client, role protocol.Role, log *slog.Logger) (*Agent, erro
 		ctx:         ctx,
 		cancel:      cancel,
 		connState:   ConnConnecting,
+		allowRelay:  cfg.RelayAllowed(),
 		listWaiters: map[string]chan protocol.Envelope{},
 		done:        make(chan struct{}),
 	}
@@ -147,11 +167,22 @@ func (a *Agent) Start() error {
 		return fmt.Errorf("prepare directories: %w", err)
 	}
 	a.state = newStateStore(a.cfg.StateDir)
+	if v, ok, err := loadAllowRelayPref(a.cfg.StateDir); err != nil {
+		a.log.Warn("cannot read UI preferences; using config default", "err", err)
+	} else if ok {
+		a.mu.Lock()
+		a.allowRelay = v
+		a.mu.Unlock()
+	}
 	sock, err := udpnet.NewSocket(a.log.With("component", "udp"))
 	if err != nil {
 		// Relay still works without UDP. Continue so auth and relay are usable.
 		a.log.Warn("bind UDP socket failed; peer-to-peer disabled", "err", err)
 	} else {
+		sock.SetLiveness(
+			time.Duration(a.cfg.P2PKeepaliveSeconds)*time.Second,
+			time.Duration(a.cfg.P2PIdleTimeoutSeconds)*time.Second,
+		)
 		a.udp = sock
 	}
 	go func() {
@@ -172,7 +203,8 @@ func (a *Agent) Close() {
 	ctrl := a.ctrl
 	a.ctrl = nil
 	a.mu.Unlock()
-	a.cancelActive("failed", "客户端已关闭", false)
+	a.stopOperation("cancelled", "客户端已关闭")
+	a.cancelActive("failed", "客户端已关闭", false, "")
 	a.cancel()
 	if ctrl != nil {
 		ctrl.close()
@@ -192,6 +224,49 @@ func (a *Agent) isUDPReady() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.udpReady && a.udp != nil
+}
+
+func (a *Agent) relayAllowed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.allowRelay
+}
+
+// SetAllowRelay changes the public-relay permission at runtime, wakes any
+// waiting operation, and persists the choice in state/prefs.json. Unchecking
+// while a relay attempt is active aborts that attempt so no further public
+// relay traffic is sent; the operation then retries over P2P only.
+func (a *Agent) SetAllowRelay(v bool) error {
+	a.mu.Lock()
+	a.allowRelay = v
+	op := a.op
+	j := a.active
+	a.mu.Unlock()
+	if !v && j != nil && (j.useRelay || j.snapshot().Mode == modeRelay) {
+		j.abortWith(statusFailed, "用户关闭了公网流量转发", protocol.RetryClassNetwork)
+	}
+	if op != nil {
+		op.notifyPolicy()
+	}
+	if err := saveAllowRelayPref(a.cfg.StateDir, v); err != nil {
+		a.log.Warn("cannot persist relay preference", "err", err)
+		return err
+	}
+	a.log.Info("relay permission changed", "allow_relay", v)
+	return nil
+}
+
+func (a *Agent) setAuthStopped(reason string) {
+	op := a.findOperation()
+	if op != nil {
+		op.stop(statusFailed, reason)
+	}
+	a.mu.Lock()
+	j := a.active
+	a.mu.Unlock()
+	if j != nil {
+		j.abortWith(statusFailed, reason, "")
+	}
 }
 
 func (a *Agent) setConn(state, message string) {
@@ -218,6 +293,7 @@ func (a *Agent) run() {
 				msg := "认证失败：" + ar.Message
 				a.log.Error("server rejected authentication", "err", err)
 				a.setConn(ConnAuthFailed, msg)
+				a.setAuthStopped("服务器认证失败，已停止自动重试")
 				// No retry: repeated wrong proofs would trigger fail2ban.
 				return
 			}
@@ -269,7 +345,7 @@ func (a *Agent) run() {
 		if a.udp != nil {
 			a.udp.ClearServer()
 		}
-		a.cancelActive("failed", "与服务器连接断开", false)
+		a.cancelActive("failed", "与服务器连接断开", false, protocol.RetryClassNetwork)
 		if a.ctx.Err() != nil {
 			return
 		}
@@ -313,14 +389,14 @@ func (a *Agent) handleEnvelope(env protocol.Envelope) {
 			}
 			a.mu.Unlock()
 			if !d.Online {
-				a.cancelActive("failed", "对端客户端已离线", false)
+				a.cancelActive("failed", "对端客户端已离线", false, protocol.RetryClassNetwork)
 			}
 		}
 	case protocol.TypePeerOffline:
 		a.mu.Lock()
 		a.peerOnline = false
 		a.mu.Unlock()
-		a.cancelActive("failed", "对端客户端已离线", false)
+		a.cancelActive("failed", "对端客户端已离线", false, protocol.RetryClassNetwork)
 	case protocol.TypeListDirReq:
 		go a.handleListRequest(env)
 	case protocol.TypeListDirResp:
@@ -371,7 +447,11 @@ func (a *Agent) routeJob(env protocol.Envelope) {
 			if reason == "" {
 				reason = "对端任务失败"
 			}
-			j.abort("failed", reason)
+			if d.Status == statusCancelled {
+				j.abort("cancelled", reason)
+			} else {
+				j.abortWith("failed", reason, d.RetryClass)
+			}
 			return
 		}
 	}
@@ -381,7 +461,7 @@ func (a *Agent) routeJob(env protocol.Envelope) {
 	}
 }
 
-func (a *Agent) cancelActive(status, reason string, notify bool) {
+func (a *Agent) cancelActive(status, reason string, notify bool, class string) {
 	a.mu.Lock()
 	j := a.active
 	a.mu.Unlock()
@@ -391,7 +471,7 @@ func (a *Agent) cancelActive(status, reason string, notify bool) {
 	if notify {
 		_ = a.sendToPeer(protocol.TypeJobCancel, j.ID, j.ID, map[string]string{"reason": reason})
 	}
-	j.abort(status, reason)
+	j.abortWith(status, reason, class)
 }
 
 func (a *Agent) currentJob() *job {
@@ -408,7 +488,8 @@ func (a *Agent) sendToPeer(typ, id, jobID string, payload any) error {
 	return ctrl.sendPayload(typ, id, jobID, a.role.Other(), payload)
 }
 
-// StartTransfer is called by the Windows UI. The job runs in the background.
+// StartTransfer is called by the Windows UI. It creates one transfer
+// operation whose attempts are retried automatically on transient failures.
 func (a *Agent) StartTransfer(direction string, paths []string) error {
 	a.log.Debug("start transfer requested", "role", a.role, "direction", direction, "paths", paths)
 	if a.role != protocol.RoleWindows {
@@ -420,10 +501,20 @@ func (a *Agent) StartTransfer(direction string, paths []string) error {
 	if len(paths) == 0 {
 		return errors.New("没有选择文件")
 	}
+	var sourceFiles []*JobFile
+	if direction == protocol.DirectionWinToUbuntu {
+		// Resolve once. Every retry reuses this identity and verifySource
+		// detects a file that changed while the operation was running.
+		files, err := resolveSourcePaths(protocol.RoleWindows, paths)
+		if err != nil {
+			return err
+		}
+		sourceFiles = files
+	}
 	a.mu.Lock()
-	if a.active != nil {
+	if a.active != nil || a.op != nil {
 		a.mu.Unlock()
-		return errors.New("已有传输任务正在进行")
+		return errors.New("已有传输任务正在进行或等待自动重试，请先取消")
 	}
 	if a.ctrl == nil {
 		a.mu.Unlock()
@@ -433,35 +524,39 @@ func (a *Agent) StartTransfer(direction string, paths []string) error {
 		a.mu.Unlock()
 		return errors.New("Ubuntu 客户端不在线")
 	}
-	a.mu.Unlock()
 	id, err := randomHex(16)
 	if err != nil {
+		a.mu.Unlock()
 		return err
 	}
-	j := newJob(a, id, direction, direction == protocol.DirectionWinToUbuntu, paths)
-	a.mu.Lock()
-	if a.active != nil {
-		a.mu.Unlock()
-		return errors.New("已有传输任务正在进行")
-	}
-	a.active = j
+	op := newTransferOp(a, id, direction, paths, sourceFiles)
+	a.op = op
 	a.mu.Unlock()
-	j.setStatus("preparing", "")
-	go a.runJob(j)
+	op.mu.Lock()
+	op.waiting = "server"
+	op.mu.Unlock()
+	go a.runOperation(op)
 	return nil
 }
 
-// CancelActiveTransfer asks the peer and local runner to cancel the current
-// job. Temporary files and resume state are kept.
+// CancelActiveTransfer cancels the current transfer operation, including a
+// scheduled automatic retry even when no job attempt is active. Temporary
+// files and resume state are kept.
 func (a *Agent) CancelActiveTransfer() error {
 	a.mu.Lock()
 	j := a.active
+	op := a.op
 	a.mu.Unlock()
-	if j == nil {
+	if op == nil && j == nil {
 		return errors.New("没有正在进行的传输")
 	}
-	_ = a.sendToPeer(protocol.TypeJobCancel, j.ID, j.ID, map[string]string{"reason": "用户取消"})
-	j.abort("cancelled", "用户已取消任务")
+	if op != nil {
+		op.stop("cancelled", "用户已取消任务")
+	}
+	if j != nil {
+		_ = a.sendToPeer(protocol.TypeJobCancel, j.ID, j.ID, map[string]string{"reason": "用户取消"})
+		j.abortWith("cancelled", "用户已取消任务", "")
+	}
 	return nil
 }
 
@@ -469,7 +564,7 @@ func (a *Agent) startIncomingJob(env protocol.Envelope) {
 	a.mu.Lock()
 	if a.active != nil {
 		a.mu.Unlock()
-		_ = a.sendToPeer(protocol.TypeJobReject, env.ID, env.JobID, protocol.JobRejectData{Error: "对端正忙"})
+		_ = a.sendToPeer(protocol.TypeJobReject, env.ID, env.JobID, protocol.JobRejectData{Error: "对端正忙", RetryClass: protocol.RetryClassPeerBusy})
 		return
 	}
 	a.mu.Unlock()
@@ -487,10 +582,11 @@ func (a *Agent) startIncomingJob(env protocol.Envelope) {
 	}
 	source := req.Direction == protocol.DirectionUbuntuToWin
 	j := newJob(a, env.JobID, req.Direction, source, nil)
+	j.useRelay = req.UseRelay
 	a.mu.Lock()
 	if a.active != nil {
 		a.mu.Unlock()
-		_ = a.sendToPeer(protocol.TypeJobReject, env.ID, env.JobID, protocol.JobRejectData{Error: "对端正忙"})
+		_ = a.sendToPeer(protocol.TypeJobReject, env.ID, env.JobID, protocol.JobRejectData{Error: "对端正忙", RetryClass: protocol.RetryClassPeerBusy})
 		return
 	}
 	a.active = j
@@ -500,7 +596,7 @@ func (a *Agent) startIncomingJob(env protocol.Envelope) {
 	go a.runJob(j)
 }
 
-func (a *Agent) finishJob(j *job, status, errText string) {
+func (a *Agent) finishJob(j *job, status, errText string) JobSnapshot {
 	snap := j.terminal(status, errText)
 	a.mu.Lock()
 	a.last = &snap
@@ -508,6 +604,7 @@ func (a *Agent) finishJob(j *job, status, errText string) {
 		a.active = nil
 	}
 	a.mu.Unlock()
+	return snap
 }
 
 // Status returns a copy of everything the UI needs.
@@ -519,9 +616,11 @@ func (a *Agent) Status() Status {
 		ConnState:   a.connState,
 		ConnMessage: a.connMessage,
 		PeerOnline:  a.peerOnline,
+		AllowRelay:  a.allowRelay,
 	}
 	j := a.active
 	last := a.last
+	op := a.op
 	a.mu.Unlock()
 	if j != nil {
 		s := j.snapshot()
@@ -529,6 +628,10 @@ func (a *Agent) Status() Status {
 	} else if last != nil {
 		cp := *last
 		st.Job = &cp
+	}
+	if op != nil {
+		rs := op.snapshot()
+		st.Retry = &rs
 	}
 	return st
 }

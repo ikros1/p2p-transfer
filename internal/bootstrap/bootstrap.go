@@ -561,13 +561,16 @@ func buildUbuntuPackage(dir, root, serverURL, password string, clientCA []byte) 
 }
 
 func writeClientConfig(path, serverURL, password string, withCA bool) error {
+	allowRelay := false
 	cfg := config.Client{
-		ServerURL:         serverURL,
-		Password:          password,
-		ReceiveDir:        "received",
-		StateDir:          "state",
-		P2PTimeoutSeconds: 12,
-		ForceRelay:        false,
+		ServerURL:             serverURL,
+		Password:              password,
+		ReceiveDir:            "received",
+		StateDir:              "state",
+		P2PTimeoutSeconds:     12,
+		AllowRelay:            &allowRelay,
+		P2PKeepaliveSeconds:   5,
+		P2PIdleTimeoutSeconds: 20,
 	}
 	if withCA {
 		cfg.CACert = filepath.ToSlash(OptionalCAPath)
@@ -614,6 +617,10 @@ func windowsReadme(serverURL string) string {
 
 也可以直接双击 p2p-transfer.exe。配置在 client.json。
 接收文件在 received/，断点状态在 state/；整个目录需要当前用户可写。
+
+打洞或 P2P 链路中断后客户端会自动重试并从断点续传。
+“公网流量转发”复选框默认不勾选：此时只允许 P2P，不会经公网服务器转发；
+勾选后，同一任务累计两次 P2P 尝试失败后才会改用公网中继。勾选状态保存在 state/prefs.json。
 `, serverURL)
 }
 

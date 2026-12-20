@@ -136,6 +136,9 @@ type JobRequestData struct {
 	Files     []FileMeta `json:"files,omitempty"`
 	Paths     []string   `json:"paths,omitempty"`
 	PubKey    string     `json:"pub_key"`
+	// UseRelay asks both sides to skip P2P for this attempt and use the public
+	// relay. The initiating Windows client decides this per attempt.
+	UseRelay bool `json:"use_relay,omitempty"`
 }
 
 type JobOfferData struct {
@@ -151,12 +154,24 @@ type JobAcceptData struct {
 
 type JobRejectData struct {
 	Error string `json:"error"`
+	// RetryClass tells the initiator whether an automatic retry can help.
+	RetryClass string `json:"retry_class,omitempty"`
 }
 
 type JobEndData struct {
 	Status string `json:"status"`
 	Error  string `json:"error,omitempty"`
+	// RetryClass classifies transient failures so the Windows retry loop can
+	// distinguish a broken link from a permanent local/peer error.
+	RetryClass string `json:"retry_class,omitempty"`
 }
+
+// Retry classes carried in job_end/job_reject. An empty class is permanent.
+const (
+	RetryClassP2P      = "p2p"
+	RetryClassNetwork  = "network"
+	RetryClassPeerBusy = "peer_busy"
+)
 
 type P2PPrepareData struct {
 	Candidates []string `json:"candidates"`

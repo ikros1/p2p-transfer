@@ -123,6 +123,10 @@ type appUI struct {
 	winMsgLabel *walk.Label
 	ubuMsgLabel *walk.Label
 
+	allowRelayCheck *walk.CheckBox
+	relayHint       *walk.Label
+	syncingRelay    bool
+
 	serverLabel *walk.Label
 	peerLabel   *walk.Label
 	modeLabel   *walk.Label
@@ -304,6 +308,13 @@ func (u *appUI) build() error {
 					ProgressBar{AssignTo: &u.fileProgress, MaxValue: 1000},
 					ProgressBar{AssignTo: &u.totalProgress, MaxValue: 1000},
 					Composite{
+						Layout: HBox{MarginsZero: true, Spacing: 12},
+						Children: []Widget{
+							CheckBox{AssignTo: &u.allowRelayCheck, Text: "公网流量转发", OnCheckedChanged: u.allowRelayChanged},
+							Label{AssignTo: &u.relayHint, Text: "未勾选：仅使用 P2P 直连；P2P 失败时只会自动重试，不会走公网转发", StretchFactor: 1},
+						},
+					},
+					Composite{
 						Layout: HBox{MarginsZero: true},
 						Children: []Widget{
 							PushButton{AssignTo: &u.cancelBtn, Text: "取消任务", MaxSize: Size{Width: 140}, OnClicked: u.cancelTransfer},
@@ -327,7 +338,43 @@ func (u *appUI) build() error {
 	u.ubuSendBtn.SetEnabled(false)
 	u.cancelBtn.SetEnabled(false)
 	u.retryBtn.SetEnabled(false)
+	u.syncRelayControl(u.agent.Status().AllowRelay)
 	return nil
+}
+
+func (u *appUI) syncRelayControl(allow bool) {
+	if u.allowRelayCheck == nil {
+		return
+	}
+	if u.allowRelayCheck.Checked() != allow {
+		u.syncingRelay = true
+		u.allowRelayCheck.SetChecked(allow)
+		u.syncingRelay = false
+	}
+	u.updateRelayHint(allow)
+}
+
+func (u *appUI) updateRelayHint(allow bool) {
+	if u.relayHint == nil {
+		return
+	}
+	if allow {
+		setText(u.relayHint, "已勾选：P2P 重试仍失败后，改用公网流量转发（经服务器中继）")
+	} else {
+		setText(u.relayHint, "未勾选：仅使用 P2P 直连；P2P 失败时只会自动重试，不会走公网转发")
+	}
+}
+
+func (u *appUI) allowRelayChanged() {
+	if u.syncingRelay || u.allowRelayCheck == nil {
+		return
+	}
+	allow := u.allowRelayCheck.Checked()
+	if err := u.agent.SetAllowRelay(allow); err != nil {
+		u.log.Warn("persist relay preference failed", "err", err)
+	}
+	u.updateRelayHint(allow)
+	u.refresh()
 }
 
 func (u *appUI) run() error {
@@ -561,6 +608,12 @@ func (u *appUI) beginTransfer(req transferRequest) {
 }
 
 func (u *appUI) retryTransfer() {
+	// A waiting operation can be retried immediately instead of waiting for
+	// the current backoff. Otherwise start a fresh operation for the last
+	// selection.
+	if u.agent.RetryNow() {
+		return
+	}
 	if u.lastReq == nil {
 		return
 	}
@@ -610,6 +663,7 @@ func setLabelUnchecked(l *walk.Label, text string) {
 
 func (u *appUI) refresh() {
 	st := u.agent.Status()
+	u.syncRelayControl(st.AllowRelay)
 
 	connText := "服务器：连接中…"
 	connColor := walk.RGB(190, 110, 0)
@@ -663,6 +717,7 @@ func (u *appUI) refresh() {
 	u.lastConn = st.ConnState
 
 	job := st.Job
+	retry := st.Retry
 	warning := ""
 	jobText := "当前没有传输任务（在左右面板勾选文件后点击对应传输按钮）"
 	fileText := "当前文件：—"
@@ -681,7 +736,11 @@ func (u *appUI) refresh() {
 		case "preparing":
 			statusText = "正在准备…"
 		case "connecting":
-			statusText = "正在打洞建立 P2P 直连…"
+			if retry != nil && retry.UseRelay {
+				statusText = "正在连接公网流量转发…"
+			} else {
+				statusText = "正在打洞建立 P2P 直连…"
+			}
 		case "transferring":
 			statusText = "正在传输…"
 		case "completed":
@@ -691,8 +750,36 @@ func (u *appUI) refresh() {
 		case "cancelled":
 			statusText = "已取消"
 		}
+		if retry != nil && !active && job.Status != "completed" {
+			statusText = "自动重试中"
+			switch retry.Waiting {
+			case "backoff":
+				if !retry.NextAttemptAt.IsZero() {
+					secs := int(time.Until(retry.NextAttemptAt).Seconds() + 0.999)
+					if secs < 0 {
+						secs = 0
+					}
+					statusText += fmt.Sprintf("（第 %d 次，%d 秒后）", retry.Attempt, secs)
+				}
+			case "peer":
+				statusText += "（等待 Ubuntu 上线）"
+			case "server":
+				statusText += "（等待服务器连接）"
+			case "peer_busy":
+				statusText += "（等待对端结束上一任务）"
+			case "attempt":
+				statusText += "（等待本次尝试结束）"
+			}
+		} else if retry != nil && retry.Attempt > 1 {
+			statusText += fmt.Sprintf("（第 %d 次尝试）", retry.Attempt)
+		}
 		jobText = fmt.Sprintf("任务：%s  ·  %s", dir, statusText)
-		if job.Error != "" && (job.Status == "failed" || job.Status == "cancelled") {
+		if retry != nil && !active && job.Status != "completed" {
+			if retry.LastError != "" {
+				jobText += "  —  " + shortText(retry.LastError, 150)
+			}
+			jobText += "（断点已保留，将自动续传）"
+		} else if job.Error != "" && (job.Status == "failed" || job.Status == "cancelled") {
 			jobText += "  —  " + shortText(job.Error, 150)
 			if job.Status == "failed" {
 				jobText += "（断点已保留，可重试续传）"
@@ -700,6 +787,12 @@ func (u *appUI) refresh() {
 		}
 		if job.Warning != "" {
 			warning = "⚠ " + job.Warning
+		}
+		if warning == "" && retry != nil && !st.AllowRelay && retry.P2PFailures > 0 {
+			warning = "⚠ 未勾选“公网流量转发”：仅使用 P2P 自动重试，不会经公网服务器转发"
+		}
+		if warning == "" && retry != nil && st.AllowRelay && retry.P2PFailures >= 2 {
+			warning = "⚠ P2P 连续失败；下一次尝试将使用公网流量转发"
 		}
 		if job.CurrentName != "" {
 			fileText = fmt.Sprintf("当前文件：%s （%s / %s）", job.CurrentName, formatBytes(job.CurrentDone), formatBytes(job.CurrentTotal))
@@ -752,13 +845,26 @@ func (u *appUI) refresh() {
 				modeText = "模式：准备中"
 			}
 		}
+		if retry != nil && !active {
+			if retry.UseRelay {
+				modeText = "模式：准备使用公网流量转发"
+				modeColor = walk.RGB(190, 110, 0)
+			} else {
+				modeText = "模式：P2P 自动重试"
+				modeColor = walk.RGB(190, 110, 0)
+			}
+		}
 		u.setStatusLabel(u.modeLabel, modeText, modeColor)
 
-		// Show a modal reminder once when P2P fallback happens during an
-		// active job, in addition to the persistent warning banner.
-		if job.Warning != "" && job.ID != u.relayWarned && active {
-			u.relayWarned = job.ID
-			walk.MsgBox(u.mw, "打洞失败", job.Warning+"\n\n文件将通过公网服务器中继传输，速度可能较慢。", walk.MsgBoxIconWarning|walk.MsgBoxOK)
+		// A modal reminder once per operation when relay is actually used;
+		// repeated automatic retries must not keep popping dialogs.
+		warnKey := job.ID
+		if retry != nil {
+			warnKey = retry.ID
+		}
+		if job.Warning != "" && job.Mode == "relay" && warnKey != u.relayWarned {
+			u.relayWarned = warnKey
+			walk.MsgBox(u.mw, "使用公网流量转发", job.Warning+"\n\n文件将通过公网服务器中继传输，速度可能较慢。", walk.MsgBoxIconWarning|walk.MsgBoxOK)
 		}
 
 		// Successful completion clears the source pane's selection; failed
@@ -772,7 +878,19 @@ func (u *appUI) refresh() {
 			u.lastReq = nil
 		}
 	} else {
-		u.setStatusLabel(u.modeLabel, "模式：—", walk.RGB(100, 100, 100))
+		if retry != nil {
+			jobText = "任务：自动重试准备中"
+			if retry.LastError != "" {
+				jobText += "  —  " + shortText(retry.LastError, 150)
+			}
+			if retry.UseRelay {
+				u.setStatusLabel(u.modeLabel, "模式：准备使用公网流量转发", walk.RGB(190, 110, 0))
+			} else {
+				u.setStatusLabel(u.modeLabel, "模式：P2P 自动重试", walk.RGB(190, 110, 0))
+			}
+		} else {
+			u.setStatusLabel(u.modeLabel, "模式：—", walk.RGB(100, 100, 100))
+		}
 	}
 
 	if warning != "" {
@@ -798,14 +916,22 @@ func (u *appUI) updateButtons() {
 		return
 	}
 	st := u.agent.Status()
-	busy := st.Job != nil && jobActive(st.Job.Status)
+	activeJob := st.Job != nil && jobActive(st.Job.Status)
+	retryActive := st.Retry != nil
+	busy := activeJob || retryActive
 	online := st.ConnState == agent.ConnConnected && st.PeerOnline
 	u.winSendBtn.SetEnabled(online && !busy && len(u.winSel) > 0)
 	u.ubuSendBtn.SetEnabled(online && !busy && len(u.ubuSel) > 0)
-	u.cancelBtn.SetEnabled(st.Job != nil && jobActive(st.Job.Status))
-	retry := u.lastReq != nil && !busy && online && st.Job != nil &&
-		(st.Job.Status == "failed" || st.Job.Status == "cancelled")
+	u.cancelBtn.SetEnabled(activeJob || retryActive)
+	pendingRetry := retryActive && !activeJob
+	retry := pendingRetry || (u.lastReq != nil && !busy && online && st.Job != nil &&
+		(st.Job.Status == "failed" || st.Job.Status == "cancelled"))
 	u.retryBtn.SetEnabled(retry)
+	if pendingRetry {
+		u.retryBtn.SetText("立即重试")
+	} else {
+		u.retryBtn.SetText("重试上次")
+	}
 	setText(u.winSelLabel, fmt.Sprintf("已选 %d 个文件", len(u.winSel)))
 	setText(u.ubuSelLabel, fmt.Sprintf("已选 %d 个文件", len(u.ubuSel)))
 }

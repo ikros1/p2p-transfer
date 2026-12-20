@@ -34,6 +34,17 @@ type wireMsg struct {
 	Index     int64  `json:"index,omitempty"`
 	DestName  string `json:"dest_name,omitempty"`
 	Error     string `json:"error,omitempty"`
+	// RetryClass lets the sender of an error tell the peer whether an
+	// automatic retry can help (for example a broken P2P link) or the failure
+	// is permanent (for example a local disk error).
+	RetryClass string `json:"retry_class,omitempty"`
+}
+
+func peerWireError(m wireMsg) error {
+	if m.Error == "" {
+		return errors.New("对端传输错误")
+	}
+	return failClass(m.RetryClass, errors.New(m.Error))
 }
 
 func writeFrame(w io.Writer, kind byte, payload []byte) error {
@@ -72,7 +83,8 @@ func wireError(w io.Writer, err error) {
 	if err == nil {
 		return
 	}
-	_ = writeWire(w, wireMsg{Type: "error", Error: err.Error()})
+	class := retryClassForError(err, modeP2P)
+	_ = writeWire(w, wireMsg{Type: "error", Error: err.Error(), RetryClass: class})
 }
 
 func readFrame(r io.Reader) (byte, []byte, error) {
@@ -130,10 +142,10 @@ func (j *job) sendFiles(w io.ReadWriter) error {
 		return err
 	}
 	if ready.Type == "error" {
-		return errors.New(ready.Error)
+		return peerWireError(ready)
 	}
 	if ready.Type != "session_ready" || ready.JobID != j.ID {
-		return errors.New("invalid session handshake")
+		return permanent(errors.New("invalid session handshake"))
 	}
 	for i, f := range j.files {
 		if err := j.ctx.Err(); err != nil {
@@ -152,21 +164,21 @@ func (j *job) sendFiles(w io.ReadWriter) error {
 			return err
 		}
 		if m.Type == "error" {
-			return errors.New(m.Error)
+			return peerWireError(m)
 		}
 		if m.Type == "file_done" {
 			if m.FileID != f.FileID {
-				return errors.New("file completion id mismatch")
+				return permanent(errors.New("file completion id mismatch"))
 			}
 			j.fileDone(i)
 			continue
 		}
 		if m.Type != "resume" {
-			return fmt.Errorf("unexpected reply %q", m.Type)
+			return permanent(fmt.Errorf("unexpected reply %q", m.Type))
 		}
 		offset := m.Offset
 		if offset < 0 || offset > f.Size || (offset%protocol.ChunkSize != 0 && offset != f.Size) {
-			err := errors.New("invalid resume offset")
+			err := permanent(errors.New("invalid resume offset"))
 			wireError(w, err)
 			return err
 		}
@@ -186,10 +198,10 @@ func (j *job) sendFiles(w io.ReadWriter) error {
 		}
 		j.a.log.Debug("transfer: source got completion reply", "job", j.ID, "type", done.Type)
 		if done.Type == "error" {
-			return errors.New(done.Error)
+			return peerWireError(done)
 		}
 		if done.Type != "file_done" || done.FileID != f.FileID {
-			return errors.New("file was not confirmed")
+			return permanent(errors.New("file was not confirmed"))
 		}
 		j.fileDone(i)
 		if err := j.verifySource(f); err != nil {
@@ -203,7 +215,7 @@ func (j *job) sendFiles(w io.ReadWriter) error {
 func (j *job) sendChunks(w io.ReadWriter, f *JobFile, offset int64, fileIndex int) error {
 	fh, err := os.Open(f.LocalPath)
 	if err != nil {
-		return err
+		return permanent(fmt.Errorf("打开源文件失败: %w", err))
 	}
 	defer fh.Close()
 	chunk := protocol.ChunkSize
@@ -220,10 +232,10 @@ func (j *job) sendChunks(w io.ReadWriter, f *JobFile, offset int64, fileIndex in
 		}
 		n, err := fh.ReadAt(buf[:want], pos)
 		if err != nil && !(errors.Is(err, io.EOF) && int64(n) == want) {
-			return fmt.Errorf("read source: %w", err)
+			return permanent(fmt.Errorf("read source: %w", err))
 		}
 		if int64(n) != want {
-			return io.ErrUnexpectedEOF
+			return permanent(io.ErrUnexpectedEOF)
 		}
 		data := buf[:want]
 		sum := sha256.Sum256(data)
@@ -239,10 +251,10 @@ func (j *job) sendChunks(w io.ReadWriter, f *JobFile, offset int64, fileIndex in
 			return err
 		}
 		if ack.Type == "error" {
-			return errors.New(ack.Error)
+			return peerWireError(ack)
 		}
 		if ack.Type != "chunk_ack" || ack.Index != index {
-			return errors.New("invalid chunk acknowledgement")
+			return permanent(errors.New("invalid chunk acknowledgement"))
 		}
 		pos += want
 		index++
@@ -257,10 +269,10 @@ func (j *job) receiveFiles(r io.ReadWriter) error {
 		return err
 	}
 	if start.Type == "error" {
-		return errors.New(start.Error)
+		return peerWireError(start)
 	}
 	if start.Type != "session_start" || start.JobID != j.ID || start.Direction != j.Direction {
-		return errors.New("invalid session start")
+		return permanent(errors.New("invalid session start"))
 	}
 	if err := writeWire(r, wireMsg{Type: "session_ready", JobID: j.ID}); err != nil {
 		return err
@@ -275,13 +287,14 @@ func (j *job) receiveFiles(r io.ReadWriter) error {
 			return err
 		}
 		if begin.Type == "error" {
-			return errors.New(begin.Error)
+			return peerWireError(begin)
 		}
 		if begin.Type != "file_begin" || begin.FileID != f.FileID || begin.Size != f.Size {
-			return errors.New("unexpected file_begin")
+			return permanent(errors.New("unexpected file_begin"))
 		}
 		open, err := j.prepareReceive(f.FileMeta, i)
 		if err != nil {
+			err = permanent(err)
 			wireError(r, err)
 			return err
 		}
@@ -334,26 +347,30 @@ func (j *job) receiveChunks(r io.ReadWriter, open *receiverOpen, fileIndex int) 
 		if kind == frameJSON {
 			var m wireMsg
 			if err := json.Unmarshal(payload, &m); err != nil {
-				return "", err
+				return "", permanent(err)
 			}
 			if m.Type == "error" {
-				return "", errors.New(m.Error)
+				return "", peerWireError(m)
 			}
 			if m.Type != "file_complete" || m.FileID != f.FileID {
-				return "", fmt.Errorf("unexpected file message %q", m.Type)
+				return "", permanent(fmt.Errorf("unexpected file message %q", m.Type))
 			}
 			if open.offset != f.Size {
-				return "", errors.New("file completed before all bytes were received")
+				return "", permanent(errors.New("file completed before all bytes were received"))
 			}
 			j.a.log.Debug("transfer: receiver got file_complete", "job", j.ID, "file", f.Name)
-			return j.finalizeReceive(open, fileIndex)
+			done, err := j.finalizeReceive(open, fileIndex)
+			if err != nil {
+				return "", permanent(err)
+			}
+			return done, nil
 		}
 		if len(payload) < chunkHeader {
-			return "", errors.New("short chunk frame")
+			return "", permanent(errors.New("short chunk frame"))
 		}
 		index := int64(binary.BigEndian.Uint64(payload[:8]))
 		if index != expected {
-			return "", errors.New("unexpected chunk index")
+			return "", permanent(errors.New("unexpected chunk index"))
 		}
 		wantHash := payload[8 : 8+sha256.Size]
 		data := payload[8+sha256.Size:]
@@ -363,7 +380,7 @@ func (j *job) receiveChunks(r io.ReadWriter, open *receiverOpen, fileIndex int) 
 			wantLen = chunk
 		}
 		if int64(len(data)) != wantLen {
-			return "", errors.New("unexpected chunk length")
+			return "", permanent(errors.New("unexpected chunk length"))
 		}
 		sum := sha256.Sum256(data)
 		if !bytesEqual(sum[:], wantHash) {
@@ -374,10 +391,10 @@ func (j *job) receiveChunks(r io.ReadWriter, open *receiverOpen, fileIndex int) 
 			if err == nil {
 				err = io.ErrShortWrite
 			}
-			return "", fmt.Errorf("写临时文件失败: %w", err)
+			return "", permanent(fmt.Errorf("写临时文件失败: %w", err))
 		}
 		if err := open.fh.Sync(); err != nil {
-			return "", fmt.Errorf("同步临时文件失败: %w", err)
+			return "", permanent(fmt.Errorf("同步临时文件失败: %w", err))
 		}
 		open.offset = pos + int64(len(data))
 		// Commit only after the data is durable. A crash before this save
@@ -395,7 +412,7 @@ func (j *job) receiveChunks(r io.ReadWriter, open *receiverOpen, fileIndex int) 
 			UpdatedAt:  time.Now(),
 		}
 		if err := j.a.state.save(st); err != nil {
-			return "", fmt.Errorf("保存续传状态失败: %w", err)
+			return "", permanent(fmt.Errorf("保存续传状态失败: %w", err))
 		}
 		if err := writeWire(r, wireMsg{Type: "chunk_ack", Index: index}); err != nil {
 			return "", err

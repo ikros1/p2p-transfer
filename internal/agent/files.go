@@ -206,6 +206,25 @@ func isLowerHex(s string) bool {
 	return s != ""
 }
 
+// ensureExpectedFiles rejects a retry offer whose source files changed since
+// the operation's first successful attempt. A source modification gets a new
+// fileId; silently accepting it would start a second copy instead of resuming.
+func ensureExpectedFiles(expected, got []protocol.FileMeta) error {
+	if len(expected) == 0 {
+		return nil
+	}
+	if len(expected) != len(got) {
+		return errors.New("源文件列表已变化，请重新选择后再传输")
+	}
+	for i := range expected {
+		e, g := expected[i], got[i]
+		if e.FileID != g.FileID || e.Name != g.Name || e.Size != g.Size || e.MTime != g.MTime {
+			return errors.New("源文件已变化，请重新选择后再传输")
+		}
+	}
+	return nil
+}
+
 func metasOf(files []*JobFile) []protocol.FileMeta {
 	out := make([]protocol.FileMeta, 0, len(files))
 	for _, f := range files {

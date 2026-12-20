@@ -38,6 +38,7 @@ type KCPConn struct {
 	stopOnce  sync.Once
 	onClose   func()
 	closeOnce sync.Once
+	closeErr  error
 }
 
 func newKCPConn(id [16]byte, output func([]byte) error) *KCPConn {
@@ -105,6 +106,9 @@ func (c *KCPConn) Read(p []byte) (int, error) {
 			return n, nil
 		}
 		if c.closed {
+			if c.closeErr != nil {
+				return 0, c.closeErr
+			}
 			return 0, io.EOF
 		}
 		if !c.readDeadline.IsZero() && time.Now().After(c.readDeadline) {
@@ -155,6 +159,9 @@ func (c *KCPConn) writeMessage(p []byte) error {
 	defer c.mu.Unlock()
 	for {
 		if c.closed {
+			if c.closeErr != nil {
+				return c.closeErr
+			}
 			return io.ErrClosedPipe
 		}
 		if !c.writeDeadline.IsZero() && time.Now().After(c.writeDeadline) {
@@ -188,9 +195,25 @@ func (c *KCPConn) CloseGraceful(timeout time.Duration) error {
 }
 
 func (c *KCPConn) Close() error {
+	c.closeWithErr(nil)
+	return nil
+}
+
+// Fail terminates the connection with a terminal error that blocked readers
+// and writers observe. It is used by the peer-liveness watchdog so a silently
+// black-holed NAT path cannot leave a transfer waiting forever.
+func (c *KCPConn) Fail(err error) {
+	if err == nil {
+		err = io.EOF
+	}
+	c.closeWithErr(err)
+}
+
+func (c *KCPConn) closeWithErr(err error) {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
 		c.closed = true
+		c.closeErr = err
 		c.cond.Broadcast()
 		c.mu.Unlock()
 		c.stopOnce.Do(func() { close(c.stopCh) })
@@ -198,7 +221,6 @@ func (c *KCPConn) Close() error {
 			c.onClose()
 		}
 	})
-	return nil
 }
 
 func (c *KCPConn) LocalAddr() net.Addr {

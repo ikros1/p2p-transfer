@@ -27,7 +27,11 @@ const (
 	modeP2P   = "p2p"
 	modeRelay = "relay"
 
-	relayWarning = "打洞失败，已切换到公网中继"
+	relayWarning = "P2P 重试失败，已切换到公网流量转发"
+
+	handshakeTimeout     = 30 * time.Second
+	p2pRegistrationWait  = time.Second
+	ubuntuSetupGraceTime = 5 * time.Second
 )
 
 type job struct {
@@ -36,6 +40,15 @@ type job struct {
 	Direction string
 	Source    bool
 	paths     []string
+	op        *transferOp
+	attempt   int
+	useRelay  bool
+	// sourceFiles are resolved once by the operation for Windows-sourced
+	// transfers so retries keep the same file identity.
+	sourceFiles []*JobFile
+	// expectedFiles, when set on Windows as the receiver, must match the
+	// job_offer of a retry attempt exactly.
+	expectedFiles []protocol.FileMeta
 
 	inbox  chan protocol.Envelope
 	ctx    context.Context
@@ -52,7 +65,10 @@ type job struct {
 	done         bool
 	cancelStatus string
 	cancelReason string
+	cancelClass  string
 	cancelOnce   sync.Once
+
+	handshakeDeadline time.Time
 }
 
 func newJob(a *Agent, id, direction string, source bool, paths []string) *job {
@@ -198,11 +214,16 @@ func (j *job) terminal(status, errText string) JobSnapshot {
 // abort cancels the context and closes the current transport so that a runner
 // blocked in network I/O wakes up promptly.
 func (j *job) abort(status, reason string) {
+	j.abortWith(status, reason, "")
+}
+
+func (j *job) abortWith(status, reason, class string) {
 	j.cancelOnce.Do(func() {
 		j.mu.Lock()
 		if !j.done && j.cancelStatus == "" {
 			j.cancelStatus = status
 			j.cancelReason = reason
+			j.cancelClass = class
 		}
 		tr := j.closer
 		j.mu.Unlock()
@@ -283,6 +304,22 @@ func validPubKey(s string) bool {
 }
 
 func (j *job) next() (protocol.Envelope, error) {
+	if !j.handshakeDeadline.IsZero() {
+		left := time.Until(j.handshakeDeadline)
+		if left <= 0 {
+			return protocol.Envelope{}, failClass(protocol.RetryClassNetwork, errors.New("任务协商超时"))
+		}
+		t := time.NewTimer(left)
+		defer t.Stop()
+		select {
+		case env := <-j.inbox:
+			return env, nil
+		case <-j.ctx.Done():
+			return protocol.Envelope{}, j.ctx.Err()
+		case <-t.C:
+			return protocol.Envelope{}, failClass(protocol.RetryClassNetwork, errors.New("任务协商超时"))
+		}
+	}
 	select {
 	case env := <-j.inbox:
 		return env, nil
@@ -305,42 +342,57 @@ func jobEndFromEnvelope(env protocol.Envelope) (protocol.JobEndData, error) {
 	if errText == "" {
 		errText = "对端任务失败"
 	}
-	return d, errors.New(errText)
+	return d, failClass(d.RetryClass, errors.New(errText))
 }
 
-// runJob owns terminal synchronization and active-job cleanup.
-func (a *Agent) runJob(j *job) {
+type jobResult struct {
+	snap  JobSnapshot
+	class string
+}
+
+// runJob owns terminal synchronization and active-job cleanup. It returns the
+// terminal snapshot and retry class so the Windows operation loop can decide
+// whether to try again and whether the attempt used P2P.
+func (a *Agent) runJob(j *job) jobResult {
 	err := j.run()
 	status := statusCompleted
 	if err != nil {
 		status = statusFailed
 	}
 	j.mu.Lock()
-	if j.cancelStatus != "" {
-		status = j.cancelStatus
-		if j.cancelReason != "" {
-			err = errors.New(j.cancelReason)
+	cancelStatus, cancelReason, cancelClass := j.cancelStatus, j.cancelReason, j.cancelClass
+	j.mu.Unlock()
+	if cancelStatus != "" {
+		status = cancelStatus
+		if cancelReason != "" {
+			err = errors.New(cancelReason)
 		}
 	}
-	j.mu.Unlock()
 	errText := ""
 	if status != statusCompleted && err != nil {
 		errText = err.Error()
-	} else if status == statusCancelled && err != nil {
-		errText = err.Error()
+	}
+	class := ""
+	if status != statusCompleted {
+		class = cancelClass
+		if class == "" && cancelStatus == "" {
+			class = retryClassForError(err, j.snapshot().Mode)
+		}
 	}
 	j.closeTransport()
+	var snap JobSnapshot
 	if a.role == protocol.RoleWindows {
-		_ = j.sendJobEnd(status, errText)
+		_ = j.sendJobEnd(status, errText, class)
 		j.waitPeerEnd()
-		a.finishJob(j, status, errText)
+		snap = a.finishJob(j, status, errText)
 	} else {
 		// Clear first so an immediate new job request isn't rejected while
 		// the final notification is on the wire.
-		a.finishJob(j, status, errText)
-		_ = j.sendJobEnd(status, errText)
+		snap = a.finishJob(j, status, errText)
+		_ = j.sendJobEnd(status, errText, class)
 	}
-	a.log.Info("job finished", "role", a.role, "job", j.ID, "status", status, "error", errText)
+	a.log.Info("job finished", "role", a.role, "job", j.ID, "status", status, "attempt", j.attempt, "class", class, "error", errText)
+	return jobResult{snap: snap, class: class}
 }
 
 func (j *job) waitPeerEnd() {
@@ -363,14 +415,16 @@ func (j *job) waitPeerEnd() {
 	}
 }
 
-func (j *job) sendJobEnd(status, errText string) error {
-	return j.a.sendToPeer(protocol.TypeJobEnd, "", j.ID, protocol.JobEndData{Status: status, Error: errText})
+func (j *job) sendJobEnd(status, errText, class string) error {
+	return j.a.sendToPeer(protocol.TypeJobEnd, "", j.ID, protocol.JobEndData{Status: status, Error: errText, RetryClass: class})
 }
 
 func (j *job) run() error {
+	j.handshakeDeadline = time.Now().Add(handshakeTimeout)
 	if err := j.handshake(); err != nil {
 		return err
 	}
+	j.handshakeDeadline = time.Time{}
 	if err := j.ctx.Err(); err != nil {
 		return err
 	}
@@ -416,9 +470,13 @@ func (j *job) handshakeWindows() error {
 	j.key = km
 	switch j.Direction {
 	case protocol.DirectionWinToUbuntu:
-		files, err := resolveSourcePaths(protocol.RoleWindows, j.paths)
-		if err != nil {
-			return err
+		files := j.sourceFiles
+		if len(files) == 0 {
+			var err error
+			files, err = resolveSourcePaths(protocol.RoleWindows, j.paths)
+			if err != nil {
+				return permanent(err)
+			}
 		}
 		j.Source = true
 		j.setFiles(files)
@@ -426,6 +484,7 @@ func (j *job) handshakeWindows() error {
 			Direction: j.Direction,
 			Files:     metasOf(files),
 			PubKey:    km.Public,
+			UseRelay:  j.useRelay,
 		}
 		if err := j.a.sendToPeer(protocol.TypeJobRequest, "", j.ID, req); err != nil {
 			return err
@@ -462,6 +521,7 @@ func (j *job) handshakeWindows() error {
 			Direction: j.Direction,
 			Paths:     append([]string(nil), j.paths...),
 			PubKey:    km.Public,
+			UseRelay:  j.useRelay,
 		}
 		if err := j.a.sendToPeer(protocol.TypeJobRequest, "", j.ID, req); err != nil {
 			return err
@@ -487,11 +547,15 @@ func (j *job) handshakeWindows() error {
 				}
 				if err := validateReceivedFiles(d.Files); err != nil {
 					_ = j.a.sendToPeer(protocol.TypeJobReject, "", j.ID, protocol.JobRejectData{Error: err.Error()})
-					return err
+					return permanent(err)
+				}
+				if err := ensureExpectedFiles(j.expectedFiles, d.Files); err != nil {
+					_ = j.a.sendToPeer(protocol.TypeJobReject, "", j.ID, protocol.JobRejectData{Error: err.Error()})
+					return permanent(err)
 				}
 				if err := j.a.ensureDirs(); err != nil {
 					_ = j.a.sendToPeer(protocol.TypeJobReject, "", j.ID, protocol.JobRejectData{Error: "接收目录不可写"})
-					return err
+					return permanent(err)
 				}
 				files := make([]*JobFile, 0, len(d.Files))
 				for _, m := range d.Files {
@@ -499,6 +563,9 @@ func (j *job) handshakeWindows() error {
 				}
 				j.setFiles(files)
 				j.peerPub = d.PubKey
+				if j.op != nil && j.op.initialFilesLen() == 0 {
+					j.op.recordInitialFiles(d.Files)
+				}
 				if err := j.a.sendToPeer(protocol.TypeJobAccept, "", j.ID, protocol.JobAcceptData{}); err != nil {
 					return err
 				}
@@ -523,7 +590,7 @@ func rejectError(env protocol.Envelope) error {
 	if d.Error == "" {
 		d.Error = "对端拒绝了任务"
 	}
-	return errors.New(d.Error)
+	return failClass(d.RetryClass, errors.New(d.Error))
 }
 
 func (j *job) handshakeUbuntu() error {
@@ -556,7 +623,7 @@ func (j *job) handshakeUbuntu() error {
 	j.peerPub = req.PubKey
 	reject := func(err error) error {
 		_ = j.a.sendToPeer(protocol.TypeJobReject, "", j.ID, protocol.JobRejectData{Error: err.Error()})
-		return err
+		return permanent(err)
 	}
 	switch req.Direction {
 	case protocol.DirectionWinToUbuntu:
@@ -625,10 +692,18 @@ type punchResult struct {
 func (j *job) sendP2PPrepare() error {
 	ctrl := j.a.currentCtrl()
 	if ctrl == nil {
-		return errors.New("未连接到服务器")
+		return failClass(protocol.RetryClassNetwork, errors.New("未连接到服务器"))
 	}
 	var candidates []string
 	if j.a.udp != nil {
+		// Make sure the server records the UDP source port that is valid right
+		// now. A retry after NAT rebinding must receive the new reflexive
+		// address, not the one from the last periodic registration.
+		ctx, cancel := context.WithTimeout(j.ctx, p2pRegistrationWait)
+		if err := j.a.udp.RefreshRegistration(ctx); err != nil {
+			j.a.log.Warn("refresh UDP registration failed; using last known mapping", "job", j.ID, "err", err)
+		}
+		cancel()
 		candidates = j.a.udp.LocalCandidates()
 	}
 	return ctrl.sendPayload(protocol.TypeP2PPrepare, "", j.ID, "", protocol.P2PPrepareData{Candidates: candidates})
@@ -679,16 +754,35 @@ func (j *job) setupTransport() (io.ReadWriteCloser, error) {
 }
 
 func (j *job) setupWindowsTransport() (io.ReadWriteCloser, error) {
-	j.a.log.Debug("windows transport setup", "job", j.ID, "force_relay", j.a.cfg.ForceRelay, "udp_ready", j.a.isUDPReady())
-	if j.a.cfg.ForceRelay || j.a.udp == nil || !j.a.isUDPReady() {
-		if err := j.a.sendToPeer(protocol.TypeRelaySwitch, "", j.ID, map[string]string{"reason": "force_relay_or_udp_unavailable"}); err != nil {
-			return nil, err
+	j.a.log.Debug("windows transport setup", "job", j.ID, "attempt", j.attempt, "use_relay", j.useRelay, "relay_allowed", j.a.relayAllowed(), "udp_ready", j.a.isUDPReady())
+	if j.useRelay {
+		if !j.a.relayAllowed() {
+			return nil, failClass(protocol.RetryClassNetwork, errors.New("公网流量转发已关闭"))
+		}
+		// relay_switch is kept as a compatibility signal for older Ubuntu
+		// clients. New clients already know the mode from use_relay.
+		if err := j.a.sendToPeer(protocol.TypeRelaySwitch, "", j.ID, map[string]string{"reason": "p2p_retry_exhausted"}); err != nil {
+			return nil, failClass(protocol.RetryClassNetwork, err)
 		}
 		j.setMode(modeRelay, relayWarning)
-		return j.connectRelay()
+		tr, err := j.connectRelay()
+		if err != nil {
+			return nil, failClass(protocol.RetryClassNetwork, err)
+		}
+		return tr, nil
+	}
+
+	if j.a.udp == nil {
+		if !j.a.relayAllowed() {
+			return nil, permanent(errors.New("UDP 不可用，且未启用公网流量转发"))
+		}
+		return nil, failClass(protocol.RetryClassP2P, errors.New("UDP 不可用"))
+	}
+	if !j.a.isUDPReady() {
+		return nil, failClass(protocol.RetryClassP2P, errors.New("UDP 尚未就绪"))
 	}
 	if err := j.sendP2PPrepare(); err != nil {
-		return nil, err
+		return nil, failClass(protocol.RetryClassNetwork, err)
 	}
 	timeout := time.Duration(j.a.cfg.P2PTimeoutSeconds) * time.Second
 	if timeout <= 0 {
@@ -703,49 +797,45 @@ func (j *job) setupWindowsTransport() (io.ReadWriteCloser, error) {
 		ownConn     io.ReadWriteCloser
 		peerReady   bool
 	)
-	fallback := func(reason string) (io.ReadWriteCloser, error) {
-		_ = j.a.sendToPeer(protocol.TypeRelaySwitch, "", j.ID, map[string]string{"reason": reason})
+	cleanup := func() {
 		stopPunch(punchCh, punchCancel)
 		if ownConn != nil {
 			_ = ownConn.Close()
 		}
-		j.setMode(modeRelay, relayWarning)
-		return j.connectRelay()
 	}
 	for {
 		if ownConn != nil && peerReady {
 			if err := j.a.sendToPeer(protocol.TypeP2PGo, "", j.ID, map[string]string{"ok": "1"}); err != nil {
-				stopPunch(punchCh, punchCancel)
-				_ = ownConn.Close()
-				return nil, err
+				cleanup()
+				return nil, failClass(protocol.RetryClassNetwork, err)
 			}
 			j.setMode(modeP2P, "")
 			ss, err := secureStream(ownConn, j.keys)
 			if err != nil {
-				_ = ownConn.Close()
-				return nil, err
+				cleanup()
+				return nil, permanent(err)
 			}
 			return ss, nil
 		}
 		select {
 		case <-j.ctx.Done():
-			stopPunch(punchCh, punchCancel)
-			if ownConn != nil {
-				_ = ownConn.Close()
-			}
+			cleanup()
 			return nil, j.ctx.Err()
 		case <-timer.C:
 			if ownConn != nil && peerReady {
 				continue
 			}
-			return fallback("p2p_timeout")
+			cleanup()
+			return nil, failClass(protocol.RetryClassP2P, errors.New("P2P 打洞超时"))
 		case r := <-punchCh:
 			punchCh = nil
 			punchCancel = nil
 			if r.err != nil {
-				return fallback("punch_failed: " + r.err.Error())
+				cleanup()
+				return nil, failClass(protocol.RetryClassP2P, fmt.Errorf("P2P 打洞失败: %w", r.err))
 			}
 			ownConn = r.conn
+			j.a.log.Debug("windows P2P conn ready", "job", j.ID, "peer_ready", peerReady)
 		case env := <-j.inbox:
 			switch env.Type {
 			case protocol.TypeP2PInfo:
@@ -759,19 +849,24 @@ func (j *job) setupWindowsTransport() (io.ReadWriteCloser, error) {
 				j.a.log.Debug("windows got p2p_info", "job", j.ID, "session", d.SessionID, "candidates", d.Candidates)
 				ch, cancel, err := j.startPunch(d.SessionID, d.Candidates)
 				if err != nil {
-					return fallback("punch_start: " + err.Error())
+					cleanup()
+					return nil, failClass(protocol.RetryClassP2P, err)
 				}
 				punchCh, punchCancel = ch, cancel
 			case protocol.TypeP2PReady:
+				j.a.log.Debug("windows got p2p_ready", "job", j.ID, "from", env.From)
 				if env.From == string(protocol.RoleUbuntu) {
 					peerReady = true
 				}
 			case protocol.TypeJobReject:
+				cleanup()
 				return nil, rejectError(env)
 			case protocol.TypeJobEnd:
+				cleanup()
 				_, e := jobEndFromEnvelope(env)
 				return nil, e
 			case protocol.TypeJobCancel:
+				cleanup()
 				return nil, errors.New("对端已取消任务")
 			}
 		}
@@ -779,12 +874,26 @@ func (j *job) setupWindowsTransport() (io.ReadWriteCloser, error) {
 }
 
 func (j *job) setupUbuntuTransport() (io.ReadWriteCloser, error) {
-	j.a.log.Debug("ubuntu transport setup", "job", j.ID, "udp_ready", j.a.isUDPReady())
+	j.a.log.Debug("ubuntu transport setup", "job", j.ID, "use_relay", j.useRelay, "udp_ready", j.a.isUDPReady())
+	if j.useRelay {
+		j.setMode(modeRelay, relayWarning)
+		tr, err := j.connectRelay()
+		if err != nil {
+			return nil, failClass(protocol.RetryClassNetwork, err)
+		}
+		return tr, nil
+	}
 	if j.a.udp != nil && j.a.isUDPReady() {
 		if err := j.sendP2PPrepare(); err != nil {
-			return nil, err
+			return nil, failClass(protocol.RetryClassNetwork, err)
 		}
 	}
+	timeout := time.Duration(j.a.cfg.P2PTimeoutSeconds)*time.Second + ubuntuSetupGraceTime
+	if timeout <= ubuntuSetupGraceTime {
+		timeout = 17 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	var (
 		punchCh     chan punchResult
 		punchCancel context.CancelFunc
@@ -802,22 +911,25 @@ func (j *job) setupUbuntuTransport() (io.ReadWriteCloser, error) {
 		case <-j.ctx.Done():
 			cleanup()
 			return nil, j.ctx.Err()
+		case <-timer.C:
+			cleanup()
+			return nil, failClass(protocol.RetryClassP2P, errors.New("等待 P2P 建立超时"))
 		case r := <-punchCh:
 			punchCh = nil
 			punchCancel = nil
 			if r.err != nil {
-				// Keep waiting for Windows' relay_switch; our failure alone
-				// does not decide the connection mode.
 				j.a.log.Warn("P2P punch attempt failed", "job", j.ID, "err", r.err)
 				continue
 			}
 			ownConn = r.conn
+			j.a.log.Debug("ubuntu P2P conn ready", "job", j.ID, "ready_sent", readySent)
 			if !readySent {
 				if err := j.a.sendToPeer(protocol.TypeP2PReady, "", j.ID, map[string]string{"ok": "1"}); err != nil {
 					cleanup()
-					return nil, err
+					return nil, failClass(protocol.RetryClassNetwork, err)
 				}
 				readySent = true
+				j.a.log.Debug("ubuntu sent p2p_ready", "job", j.ID)
 			}
 		case env := <-j.inbox:
 			switch env.Type {
@@ -848,7 +960,7 @@ func (j *job) setupUbuntuTransport() (io.ReadWriteCloser, error) {
 				ss, err := secureStream(ownConn, j.keys)
 				if err != nil {
 					cleanup()
-					return nil, err
+					return nil, permanent(err)
 				}
 				return ss, nil
 			case protocol.TypeRelaySwitch:
@@ -858,7 +970,11 @@ func (j *job) setupUbuntuTransport() (io.ReadWriteCloser, error) {
 				cleanup()
 				punchCh, punchCancel, ownConn = nil, nil, nil
 				j.setMode(modeRelay, relayWarning)
-				return j.connectRelay()
+				tr, err := j.connectRelay()
+				if err != nil {
+					return nil, failClass(protocol.RetryClassNetwork, err)
+				}
+				return tr, nil
 			case protocol.TypeJobReject:
 				cleanup()
 				return nil, rejectError(env)
@@ -884,13 +1000,13 @@ func secureStream(rw io.ReadWriteCloser, keys *protocol.SessionKeys) (io.ReadWri
 func (j *job) verifySource(f *JobFile) error {
 	st, err := os.Stat(f.LocalPath)
 	if err != nil {
-		return fmt.Errorf("源文件不可访问: %w", err)
+		return permanent(fmt.Errorf("源文件不可访问: %w", err))
 	}
 	if !st.Mode().IsRegular() {
-		return errors.New("源文件不是普通文件")
+		return permanent(errors.New("源文件不是普通文件"))
 	}
 	if st.Size() != f.Size || st.ModTime().UnixNano() != f.MTime {
-		return errors.New("源文件在传输期间发生变化，请重新选择")
+		return permanent(errors.New("源文件在传输期间发生变化，请重新选择"))
 	}
 	return nil
 }
