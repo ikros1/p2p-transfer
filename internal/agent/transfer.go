@@ -259,8 +259,32 @@ func (j *job) sendChunks(w io.ReadWriter, f *JobFile, offset int64, fileIndex in
 		pos += want
 		index++
 		j.fileProgress(fileIndex, pos)
+		if err := j.waitChunkDelay(); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// waitChunkDelay gives control traffic a gap after each acknowledged chunk.
+// It is interruptible so cancellation does not wait out a long configured
+// pause.
+func (j *job) waitChunkDelay() error {
+	if j.chunkDelayMS <= 0 {
+		return nil
+	}
+	delay := time.Duration(j.chunkDelayMS) * time.Millisecond
+	if j.testChunkDelay != nil {
+		return j.testChunkDelay(delay)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-j.ctx.Done():
+		return j.ctx.Err()
+	}
 }
 
 func (j *job) receiveFiles(r io.ReadWriter) error {

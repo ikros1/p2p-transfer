@@ -72,14 +72,15 @@ type RetryStatus struct {
 
 // Status is the full UI state.
 type Status struct {
-	Role        string
-	ServerURL   string
-	ConnState   string
-	ConnMessage string
-	PeerOnline  bool
-	AllowRelay  bool
-	Retry       *RetryStatus
-	Job         *JobSnapshot
+	Role         string
+	ServerURL    string
+	ConnState    string
+	ConnMessage  string
+	PeerOnline   bool
+	AllowRelay   bool
+	ChunkDelayMS int
+	Retry        *RetryStatus
+	Job          *JobSnapshot
 }
 
 // Agent is one client endpoint. Exactly one Agent runs per process.
@@ -94,20 +95,25 @@ type Agent struct {
 	udp   *udpnet.Socket
 	state *stateStore
 
-	mu          sync.Mutex
-	ctrl        *controlClient
-	connState   string
-	connMessage string
-	peerOnline  bool
-	udpReady    bool
-	allowRelay  bool
-	active      *job
-	op          *transferOp
-	last        *JobSnapshot
-	listWaiters map[string]chan protocol.Envelope
-	closed      bool
-	done        chan struct{}
-	doneOnce    sync.Once
+	// prefsMu serializes UI preference updates and their snapshot-based file
+	// writes so one setting cannot overwrite a concurrent update to another.
+	prefsMu sync.Mutex
+
+	mu           sync.Mutex
+	ctrl         *controlClient
+	connState    string
+	connMessage  string
+	peerOnline   bool
+	udpReady     bool
+	allowRelay   bool
+	chunkDelayMS int
+	active       *job
+	op           *transferOp
+	last         *JobSnapshot
+	listWaiters  map[string]chan protocol.Envelope
+	closed       bool
+	done         chan struct{}
+	doneOnce     sync.Once
 	// testRunJob replaces the real network job in unit tests of the retry
 	// loop. It is nil in production.
 	testRunJob func(*job) jobResult
@@ -126,15 +132,16 @@ func New(cfg *config.Client, role protocol.Role, log *slog.Logger) (*Agent, erro
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &Agent{
-		cfg:         cfg,
-		role:        role,
-		log:         log,
-		ctx:         ctx,
-		cancel:      cancel,
-		connState:   ConnConnecting,
-		allowRelay:  cfg.RelayAllowed(),
-		listWaiters: map[string]chan protocol.Envelope{},
-		done:        make(chan struct{}),
+		cfg:          cfg,
+		role:         role,
+		log:          log,
+		ctx:          ctx,
+		cancel:       cancel,
+		connState:    ConnConnecting,
+		allowRelay:   cfg.RelayAllowed(),
+		chunkDelayMS: protocol.DefaultChunkDelayMS,
+		listWaiters:  map[string]chan protocol.Envelope{},
+		done:         make(chan struct{}),
 	}
 	return a, nil
 }
@@ -167,11 +174,16 @@ func (a *Agent) Start() error {
 		return fmt.Errorf("prepare directories: %w", err)
 	}
 	a.state = newStateStore(a.cfg.StateDir)
-	if v, ok, err := loadAllowRelayPref(a.cfg.StateDir); err != nil {
-		a.log.Warn("cannot read UI preferences; using config default", "err", err)
-	} else if ok {
+	if p, err := loadUIPrefs(a.cfg.StateDir); err != nil {
+		a.log.Warn("cannot read UI preferences; using defaults", "err", err)
+	} else {
 		a.mu.Lock()
-		a.allowRelay = v
+		if p.AllowRelay != nil {
+			a.allowRelay = *p.AllowRelay
+		}
+		if p.ChunkDelayMS != nil {
+			a.chunkDelayMS = *p.ChunkDelayMS
+		}
 		a.mu.Unlock()
 	}
 	sock, err := udpnet.NewSocket(a.log.With("component", "udp"))
@@ -232,28 +244,68 @@ func (a *Agent) relayAllowed() bool {
 	return a.allowRelay
 }
 
+// preferencesLocked snapshots both UI choices. The caller must hold a.mu.
+func (a *Agent) preferencesLocked() uiPrefs {
+	allow := a.allowRelay
+	delay := a.chunkDelayMS
+	return uiPrefs{AllowRelay: &allow, ChunkDelayMS: &delay}
+}
+
 // SetAllowRelay changes the public-relay permission at runtime, wakes any
 // waiting operation, and persists the choice in state/prefs.json. Unchecking
 // while a relay attempt is active aborts that attempt so no further public
 // relay traffic is sent; the operation then retries over P2P only.
 func (a *Agent) SetAllowRelay(v bool) error {
+	a.prefsMu.Lock()
 	a.mu.Lock()
 	a.allowRelay = v
 	op := a.op
 	j := a.active
+	prefs := a.preferencesLocked()
 	a.mu.Unlock()
+	err := saveUIPrefs(a.cfg.StateDir, prefs)
+	a.prefsMu.Unlock()
 	if !v && j != nil && (j.useRelay || j.snapshot().Mode == modeRelay) {
 		j.abortWith(statusFailed, "用户关闭了公网流量转发", protocol.RetryClassNetwork)
 	}
 	if op != nil {
 		op.notifyPolicy()
 	}
-	if err := saveAllowRelayPref(a.cfg.StateDir, v); err != nil {
+	if err != nil {
 		a.log.Warn("cannot persist relay preference", "err", err)
 		return err
 	}
 	a.log.Info("relay permission changed", "allow_relay", v)
 	return nil
+}
+
+// SetChunkDelayMS changes how long a sender pauses after each acknowledged
+// 10 MiB chunk. New attempts snapshot the value; an attempt already running
+// keeps its own snapshot. The choice is persisted alongside allow_relay.
+func (a *Agent) SetChunkDelayMS(ms int) error {
+	if err := protocol.ValidateChunkDelayMS(ms); err != nil {
+		return fmt.Errorf("分片结束停滞时间必须在 0–%d 毫秒之间", protocol.MaxChunkDelayMS)
+	}
+	a.prefsMu.Lock()
+	a.mu.Lock()
+	a.chunkDelayMS = ms
+	prefs := a.preferencesLocked()
+	a.mu.Unlock()
+	err := saveUIPrefs(a.cfg.StateDir, prefs)
+	a.prefsMu.Unlock()
+	if err != nil {
+		a.log.Warn("cannot persist chunk delay preference", "err", err)
+		return err
+	}
+	a.log.Info("chunk delay changed", "chunk_delay_ms", ms)
+	return nil
+}
+
+// chunkDelay returns the current setting for a new job attempt.
+func (a *Agent) chunkDelay() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.chunkDelayMS
 }
 
 func (a *Agent) setAuthStopped(reason string) {
@@ -580,8 +632,13 @@ func (a *Agent) startIncomingJob(env protocol.Envelope) {
 		_ = a.sendToPeer(protocol.TypeJobReject, env.ID, env.JobID, protocol.JobRejectData{Error: "无效的传输方向"})
 		return
 	}
+	delayMS, err := protocol.ResolveChunkDelayMS(req.ChunkDelayMS)
+	if err != nil {
+		_ = a.sendToPeer(protocol.TypeJobReject, env.ID, env.JobID, protocol.JobRejectData{Error: "无效的分片结束停滞时间"})
+		return
+	}
 	source := req.Direction == protocol.DirectionUbuntuToWin
-	j := newJob(a, env.JobID, req.Direction, source, nil)
+	j := newJob(a, env.JobID, req.Direction, source, nil, delayMS)
 	j.useRelay = req.UseRelay
 	a.mu.Lock()
 	if a.active != nil {
@@ -611,12 +668,13 @@ func (a *Agent) finishJob(j *job, status, errText string) JobSnapshot {
 func (a *Agent) Status() Status {
 	a.mu.Lock()
 	st := Status{
-		Role:        string(a.role),
-		ServerURL:   a.cfg.ServerURL,
-		ConnState:   a.connState,
-		ConnMessage: a.connMessage,
-		PeerOnline:  a.peerOnline,
-		AllowRelay:  a.allowRelay,
+		Role:         string(a.role),
+		ServerURL:    a.cfg.ServerURL,
+		ConnState:    a.connState,
+		ConnMessage:  a.connMessage,
+		PeerOnline:   a.peerOnline,
+		AllowRelay:   a.allowRelay,
+		ChunkDelayMS: a.chunkDelayMS,
 	}
 	j := a.active
 	last := a.last

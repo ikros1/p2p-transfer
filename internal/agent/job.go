@@ -35,14 +35,15 @@ const (
 )
 
 type job struct {
-	a         *Agent
-	ID        string
-	Direction string
-	Source    bool
-	paths     []string
-	op        *transferOp
-	attempt   int
-	useRelay  bool
+	a            *Agent
+	ID           string
+	Direction    string
+	Source       bool
+	paths        []string
+	op           *transferOp
+	attempt      int
+	useRelay     bool
+	chunkDelayMS int
 	// sourceFiles are resolved once by the operation for Windows-sourced
 	// transfers so retries keep the same file identity.
 	sourceFiles []*JobFile
@@ -69,19 +70,22 @@ type job struct {
 	cancelOnce   sync.Once
 
 	handshakeDeadline time.Time
+	// testChunkDelay replaces the real per-chunk timer in tests.
+	testChunkDelay func(time.Duration) error
 }
 
-func newJob(a *Agent, id, direction string, source bool, paths []string) *job {
+func newJob(a *Agent, id, direction string, source bool, paths []string, chunkDelayMS int) *job {
 	ctx, cancel := context.WithCancel(a.ctx)
 	return &job{
-		a:         a,
-		ID:        id,
-		Direction: direction,
-		Source:    source,
-		paths:     append([]string(nil), paths...),
-		inbox:     make(chan protocol.Envelope, 128),
-		ctx:       ctx,
-		cancel:    cancel,
+		a:            a,
+		ID:           id,
+		Direction:    direction,
+		Source:       source,
+		paths:        append([]string(nil), paths...),
+		chunkDelayMS: chunkDelayMS,
+		inbox:        make(chan protocol.Envelope, 128),
+		ctx:          ctx,
+		cancel:       cancel,
 		snap: JobSnapshot{
 			ID:        id,
 			Direction: direction,
@@ -468,6 +472,7 @@ func (j *job) handshakeWindows() error {
 		return err
 	}
 	j.key = km
+	delayMS := j.chunkDelayMS
 	switch j.Direction {
 	case protocol.DirectionWinToUbuntu:
 		files := j.sourceFiles
@@ -481,10 +486,11 @@ func (j *job) handshakeWindows() error {
 		j.Source = true
 		j.setFiles(files)
 		req := protocol.JobRequestData{
-			Direction: j.Direction,
-			Files:     metasOf(files),
-			PubKey:    km.Public,
-			UseRelay:  j.useRelay,
+			Direction:    j.Direction,
+			Files:        metasOf(files),
+			PubKey:       km.Public,
+			ChunkDelayMS: &delayMS,
+			UseRelay:     j.useRelay,
 		}
 		if err := j.a.sendToPeer(protocol.TypeJobRequest, "", j.ID, req); err != nil {
 			return err
@@ -518,10 +524,11 @@ func (j *job) handshakeWindows() error {
 	case protocol.DirectionUbuntuToWin:
 		j.Source = false
 		req := protocol.JobRequestData{
-			Direction: j.Direction,
-			Paths:     append([]string(nil), j.paths...),
-			PubKey:    km.Public,
-			UseRelay:  j.useRelay,
+			Direction:    j.Direction,
+			Paths:        append([]string(nil), j.paths...),
+			PubKey:       km.Public,
+			ChunkDelayMS: &delayMS,
+			UseRelay:     j.useRelay,
 		}
 		if err := j.a.sendToPeer(protocol.TypeJobRequest, "", j.ID, req); err != nil {
 			return err

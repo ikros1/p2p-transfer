@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"p2p-transfer/internal/config"
 	"p2p-transfer/internal/protocol"
@@ -134,6 +136,16 @@ func TestResumeUsesCommittedOffset(t *testing.T) {
 	srcJob.setFiles(srcJob.files)
 	recvJob.setFiles(recvJob.files)
 
+	var waitMu sync.Mutex
+	var waits []time.Duration
+	srcJob.chunkDelayMS = 100
+	srcJob.testChunkDelay = func(d time.Duration) error {
+		waitMu.Lock()
+		waits = append(waits, d)
+		waitMu.Unlock()
+		return nil
+	}
+
 	c1, c2 := net.Pipe()
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -151,6 +163,18 @@ func TestResumeUsesCommittedOffset(t *testing.T) {
 	_ = c2.Close()
 	if recvErr != nil {
 		t.Fatalf("receiver: %v", recvErr)
+	}
+
+	waitMu.Lock()
+	gotWaits := append([]time.Duration(nil), waits...)
+	waitMu.Unlock()
+	if len(gotWaits) != 2 {
+		t.Fatalf("chunk waits = %d, want one per acknowledged remaining chunk (2)", len(gotWaits))
+	}
+	for i, d := range gotWaits {
+		if d != 100*time.Millisecond {
+			t.Fatalf("chunk wait %d = %s, want 100ms", i, d)
+		}
 	}
 
 	// First 10 MiB must remain the receiver's committed prefix; the rest
@@ -248,5 +272,38 @@ func TestPrepareReceiveSkipsCompletedFinal(t *testing.T) {
 	}
 	if !open.skip || open.finalPath != final {
 		t.Fatalf("expected completed skip, got %+v", open)
+	}
+}
+
+func TestWaitChunkDelayUsesConfiguredDuration(t *testing.T) {
+	j := &job{chunkDelayMS: 50, ctx: context.Background()}
+	start := time.Now()
+	if err := j.waitChunkDelay(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed < 45*time.Millisecond {
+		t.Fatalf("chunk delay returned after %s, want about 50ms", elapsed)
+	}
+}
+
+func TestWaitChunkDelayHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	j := &job{chunkDelayMS: 5000, ctx: ctx}
+	done := make(chan error, 1)
+	go func() { done <- j.waitChunkDelay() }()
+	start := time.Now()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("wait error = %v, want context canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("canceled chunk delay took %s", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("chunk delay did not return after cancellation")
 	}
 }

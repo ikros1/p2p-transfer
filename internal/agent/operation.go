@@ -183,7 +183,7 @@ func (a *Agent) runOperation(op *transferOp) {
 			op.stop(statusFailed, "生成任务标识失败")
 			return
 		}
-		j := newJob(a, id, op.direction, op.direction == protocol.DirectionWinToUbuntu, op.paths)
+		j := newJob(a, id, op.direction, op.direction == protocol.DirectionWinToUbuntu, op.paths, a.chunkDelay())
 		j.op = op
 		j.attempt = attempt
 		j.useRelay = plannedRelay

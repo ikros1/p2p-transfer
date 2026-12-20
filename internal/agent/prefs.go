@@ -3,49 +3,63 @@ package agent
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+
+	"p2p-transfer/internal/protocol"
 )
 
 const prefsFileName = "prefs.json"
 
 type uiPrefs struct {
-	AllowRelay *bool `json:"allow_relay,omitempty"`
+	AllowRelay   *bool `json:"allow_relay,omitempty"`
+	ChunkDelayMS *int  `json:"chunk_delay_ms,omitempty"`
 }
 
 func prefsPath(stateDir string) string {
 	return filepath.Join(stateDir, prefsFileName)
 }
 
-// loadAllowRelayPref returns (value, present, error). A missing file is not an
-// error; a corrupt file is reported so the caller can keep the config default.
-func loadAllowRelayPref(stateDir string) (bool, bool, error) {
+// loadUIPrefs reads the persisted UI choices. A missing file is not an error;
+// fields absent from an older file are left nil so the caller can apply its
+// own defaults. A corrupt file or an out-of-range stored delay is reported.
+func loadUIPrefs(stateDir string) (uiPrefs, error) {
+	var p uiPrefs
 	b, err := os.ReadFile(prefsPath(stateDir))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return false, false, nil
+			return p, nil
 		}
-		return false, false, err
+		return p, err
 	}
-	var p uiPrefs
 	if err := json.Unmarshal(b, &p); err != nil {
-		return false, false, err
+		return p, err
 	}
-	if p.AllowRelay == nil {
-		return false, false, nil
+	if p.ChunkDelayMS != nil {
+		if err := protocol.ValidateChunkDelayMS(*p.ChunkDelayMS); err != nil {
+			return uiPrefs{}, fmt.Errorf("invalid chunk_delay_ms in prefs: %w", err)
+		}
 	}
-	return *p.AllowRelay, true, nil
+	return p, nil
 }
 
-func saveAllowRelayPref(stateDir string, value bool) error {
+// saveUIPrefs replaces the preference file atomically. Callers serialize
+// saves and build the full snapshot from the current Agent state so changing
+// one setting cannot accidentally erase the other.
+func saveUIPrefs(stateDir string, p uiPrefs) error {
 	if stateDir == "" {
 		return errors.New("state_dir is empty")
+	}
+	if p.ChunkDelayMS != nil {
+		if err := protocol.ValidateChunkDelayMS(*p.ChunkDelayMS); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return err
 	}
-	v := value
-	b, err := json.MarshalIndent(uiPrefs{AllowRelay: &v}, "", "  ")
+	b, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -57,6 +71,10 @@ func saveAllowRelayPref(stateDir string, value bool) error {
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(b); err != nil {
 		_ = tmp.Close()
 		return err

@@ -96,6 +96,47 @@ func TestAutoRetryEscalatesToRelayAfterTwoP2PFailures(t *testing.T) {
 	}
 }
 
+func TestChunkDelaySnapshotChangesOnNextAttempt(t *testing.T) {
+	var mu sync.Mutex
+	var delays []int
+	runner := func(j *job) jobResult {
+		mu.Lock()
+		delays = append(delays, j.chunkDelayMS)
+		count := len(delays)
+		mu.Unlock()
+		if count == 1 {
+			snap := j.a.finishJob(j, statusFailed, "模拟网络失败")
+			return jobResult{snap: snap, class: protocol.RetryClassP2P}
+		}
+		snap := j.a.finishJob(j, statusCompleted, "")
+		return jobResult{snap: snap}
+	}
+	a, src := newRetryTestAgent(t, false, runner)
+	if err := a.SetChunkDelayMS(80); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.StartTransfer(protocol.DirectionWinToUbuntu, []string{src}); err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, a, 5*time.Second, func(st Status) bool {
+		return st.Retry != nil && st.Job != nil && st.Job.Status == statusFailed && st.Retry.Attempt == 1
+	})
+	if err := a.SetChunkDelayMS(250); err != nil {
+		t.Fatal(err)
+	}
+	if !a.RetryNow() {
+		t.Fatal("retry was not waiting for an immediate retry")
+	}
+	waitStatus(t, a, 5*time.Second, func(st Status) bool {
+		return st.Job != nil && st.Job.Status == statusCompleted && st.Retry == nil
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(delays) != 2 || delays[0] != 80 || delays[1] != 250 {
+		t.Fatalf("attempt chunk delays = %v, want [80 250]", delays)
+	}
+}
+
 func TestAutoRetryNeverUsesRelayWhenDisabled(t *testing.T) {
 	var mu sync.Mutex
 	var attempts []int

@@ -38,7 +38,36 @@ const (
 	ChunkSize       int64 = 10 << 20 // 10 MiB logical chunks
 	MaxListingItems       = 5000
 	ProtocolVersion       = 1
+
+	// DefaultChunkDelayMS is the initial per-chunk sender pause on a new
+	// client. MaxChunkDelayMS bounds both local input and values received from
+	// a peer.
+	DefaultChunkDelayMS = 100
+	MaxChunkDelayMS     = 60000
 )
+
+// ValidateChunkDelayMS checks the configured sender pause after each
+// acknowledged 10 MiB chunk.
+func ValidateChunkDelayMS(ms int) error {
+	if ms < 0 || ms > MaxChunkDelayMS {
+		return fmt.Errorf("chunk delay must be between 0 and %d ms", MaxChunkDelayMS)
+	}
+	return nil
+}
+
+// ResolveChunkDelayMS reads the optional per-job value from a request. A
+// missing field comes from an older client and keeps its old no-delay
+// behavior; an explicit zero means the same thing. New Windows clients always
+// send their configured value.
+func ResolveChunkDelayMS(ms *int) (int, error) {
+	if ms == nil {
+		return 0, nil
+	}
+	if err := ValidateChunkDelayMS(*ms); err != nil {
+		return 0, err
+	}
+	return *ms, nil
+}
 
 // Control message types.
 const (
@@ -136,6 +165,10 @@ type JobRequestData struct {
 	Files     []FileMeta `json:"files,omitempty"`
 	Paths     []string   `json:"paths,omitempty"`
 	PubKey    string     `json:"pub_key"`
+	// ChunkDelayMS is the sender pause after each acknowledged chunk for this
+	// attempt. It is optional on the wire so older clients remain compatible;
+	// a missing value keeps the old no-delay behavior.
+	ChunkDelayMS *int `json:"chunk_delay_ms,omitempty"`
 	// UseRelay asks both sides to skip P2P for this attempt and use the public
 	// relay. The initiating Windows client decides this per attempt.
 	UseRelay bool `json:"use_relay,omitempty"`

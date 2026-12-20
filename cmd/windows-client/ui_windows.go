@@ -127,6 +127,9 @@ type appUI struct {
 	relayHint       *walk.Label
 	syncingRelay    bool
 
+	chunkDelayEdit    *walk.NumberEdit
+	syncingChunkDelay bool
+
 	serverLabel *walk.Label
 	peerLabel   *walk.Label
 	modeLabel   *walk.Label
@@ -199,7 +202,7 @@ func (u *appUI) build() error {
 		AssignTo: &u.mw,
 		Title:    "P2P 文件传输 · Windows ↔ Ubuntu",
 		Size:     Size{Width: 1280, Height: 860},
-		MinSize:  Size{Width: 1000, Height: 660},
+		MinSize:  Size{Width: 1000, Height: 700},
 		Layout:   VBox{Margins: Margins{Left: 10, Top: 10, Right: 10, Bottom: 10}, Spacing: 8},
 		Children: []Widget{
 			Composite{
@@ -315,6 +318,24 @@ func (u *appUI) build() error {
 						},
 					},
 					Composite{
+						Layout: HBox{MarginsZero: true, Spacing: 8},
+						Children: []Widget{
+							Label{Text: "分片结束停滞："},
+							NumberEdit{
+								AssignTo:           &u.chunkDelayEdit,
+								MinValue:           0,
+								MaxValue:           float64(protocol.MaxChunkDelayMS),
+								Decimals:           0,
+								Increment:          10,
+								SpinButtonsVisible: true,
+								Suffix:             " ms",
+								MinSize:            Size{Width: 120},
+								OnValueChanged:     u.chunkDelayChanged,
+							},
+							Label{Text: "每 10 MiB 分片确认后等待；0 关闭；对下一次任务尝试生效", StretchFactor: 1},
+						},
+					},
+					Composite{
 						Layout: HBox{MarginsZero: true},
 						Children: []Widget{
 							PushButton{AssignTo: &u.cancelBtn, Text: "取消任务", MaxSize: Size{Width: 140}, OnClicked: u.cancelTransfer},
@@ -338,8 +359,32 @@ func (u *appUI) build() error {
 	u.ubuSendBtn.SetEnabled(false)
 	u.cancelBtn.SetEnabled(false)
 	u.retryBtn.SetEnabled(false)
-	u.syncRelayControl(u.agent.Status().AllowRelay)
+	st := u.agent.Status()
+	u.syncRelayControl(st.AllowRelay)
+	u.syncChunkDelayControl(st.ChunkDelayMS)
 	return nil
+}
+
+func (u *appUI) syncChunkDelayControl(ms int) {
+	if u.chunkDelayEdit == nil {
+		return
+	}
+	u.syncingChunkDelay = true
+	err := u.chunkDelayEdit.SetValue(float64(ms))
+	u.syncingChunkDelay = false
+	if err != nil {
+		u.log.Warn("set chunk delay control", "err", err)
+	}
+}
+
+func (u *appUI) chunkDelayChanged() {
+	if u.syncingChunkDelay || u.chunkDelayEdit == nil {
+		return
+	}
+	ms := int(u.chunkDelayEdit.Value())
+	if err := u.agent.SetChunkDelayMS(ms); err != nil {
+		u.log.Warn("persist chunk delay preference failed", "err", err)
+	}
 }
 
 func (u *appUI) syncRelayControl(allow bool) {
